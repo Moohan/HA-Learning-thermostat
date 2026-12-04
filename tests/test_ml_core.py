@@ -115,3 +115,32 @@ async def test_many_changes_on_one_day_are_not_enough(hass, tmp_path):
     await hass.async_add_executor_job(write)
     model = MLCore(hass, path, str(tmp_path / "model.joblib"), feature_names=[])
     assert not await model.async_train_model()
+
+
+@pytest.mark.parametrize(("difference", "fallback_expected"), [(4.0, False), (1.5, True)])
+async def test_missing_context_uses_only_validated_fallback(hass, tmp_path, difference, fallback_expected):
+    """A context model cannot silently substitute imputed readings for missing context."""
+    path = str(tmp_path / "training.csv")
+    store = TrainingStore(path, ["presence"])
+    start = dt_util.utcnow() - timedelta(days=30)
+
+    def write():
+        for i in range(80):
+            present = (i // 4 + i % 4) % 2
+            store.append({
+                "timestamp": (start + timedelta(hours=6*i)).isoformat(),
+                "presence": "on" if present else "off",
+                "target_temperature": 20 + difference * present,
+            })
+
+    await hass.async_add_executor_job(write)
+    model = MLCore(hass, path, str(tmp_path / "model.joblib"), feature_names=["presence"])
+    assert await model.async_train_model()
+    assert model.quality["strategy"] == "context"
+    assert (model.quality["fallback_strategy"] is not None) is fallback_expected
+    off = await model.async_predict_temperature({"presence": "off"})
+    on = await model.async_predict_temperature({"presence": "on"})
+    assert on - off > difference / 2
+    for values in ({}, {"presence": "unavailable"}, {"presence": "unexpected"}):
+        result = await model.async_predict_temperature(values)
+        assert (result is not None) is fallback_expected

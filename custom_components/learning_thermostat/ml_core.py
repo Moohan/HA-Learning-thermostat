@@ -29,7 +29,7 @@ from homeassistant.util import dt as dt_util
 from .storage import read_training_snapshot
 
 _LOGGER = logging.getLogger(__name__)
-MODEL_VERSION = 2
+MODEL_VERSION = 3
 MIN_SAMPLES = 30
 MIN_DAYS = 7
 TRAINING_WINDOW = timedelta(days=180)
@@ -58,6 +58,9 @@ class TrainedModel:
     baseline_mae: float
     approved: bool
     last_observation: datetime
+    fallback_pipeline: Pipeline | None
+    fallback_strategy: str | None
+    known_categories: dict[str, frozenset[str]]
 
 
 def _clean_sensor(value: object) -> str | None:
@@ -138,6 +141,7 @@ class MLCore:
             "baseline_mae": round(model.baseline_mae, 3),
             "temperature_unit": model.temperature_unit,
             "approved": model.approved,
+            "fallback_strategy": model.fallback_strategy,
         }
 
     async def async_initialize(self) -> None:
@@ -227,6 +231,8 @@ class MLCore:
 
             selected = None
             selected_mae = math.inf
+            simple = None
+            simple_mae = math.inf
             baseline_mae = math.inf
             for strategy, pipeline in candidates:
                 pipeline.fit(frame.loc[training], target.loc[training])
@@ -238,16 +244,31 @@ class MLCore:
                 if selected is None or error < selected_mae - self._improvement_margin:
                     selected = (strategy, pipeline)
                     selected_mae = error
+                if strategy != "context" and (
+                    simple is None or error < simple_mae - self._improvement_margin
+                ):
+                    simple = (strategy, pipeline)
+                    simple_mae = error
 
             assert selected is not None
             strategy, pipeline = selected
             pipeline.fit(frame, target)
+            fallback_strategy = None
+            fallback_pipeline = None
+            if strategy == "context" and simple is not None and simple_mae <= self._error_limit:
+                fallback_strategy, fallback_pipeline = simple
+                fallback_pipeline.fit(frame, target)
+            known_categories = {
+                name: frozenset(data[name].map(_clean_sensor).dropna())
+                for name in categorical
+            } if strategy == "context" else {}
             return TrainedModel(
                 MODEL_VERSION, self._features, self._timezone,
                 tuple(numeric), tuple(categorical), pipeline,
                 self._temperature_unit, strategy, len(data), int(holdout.sum()),
                 selected_mae, baseline_mae, selected_mae <= self._error_limit,
                 timestamps.iloc[-1].to_pydatetime(),
+                fallback_pipeline, fallback_strategy, known_categories,
             )
         except FileNotFoundError:
             _LOGGER.debug("No thermostat training data yet")
@@ -295,8 +316,32 @@ class MLCore:
             data = pd.DataFrame([sensor_data])
             timestamps = pd.Series(pd.to_datetime([dt_util.utcnow()], utc=True))
             frame = _feature_frame(data, timestamps, model.numeric, model.categorical, model.timezone)
-            result = float(model.pipeline.predict(frame)[0])
+            pipeline = model.pipeline
+            if model.strategy == "context" and not MLCore._context_available(model, sensor_data):
+                if model.fallback_pipeline is None:
+                    return None
+                pipeline = model.fallback_pipeline
+            result = float(pipeline.predict(frame)[0])
             return result if math.isfinite(result) else None
         except Exception:
             _LOGGER.debug("Could not predict thermostat temperature", exc_info=True)
             return None
+
+
+    @staticmethod
+    def _context_available(model: TrainedModel, sensor_data: Mapping[str, str]) -> bool:
+        """Require adequate coverage of known context before trusting a model."""
+        usable = 0
+        for name in model.numeric:
+            value = _clean_sensor(sensor_data.get(name))
+            if value is not None:
+                try:
+                    usable += int(math.isfinite(float(value)))
+                except ValueError:
+                    pass
+        for name in model.categorical:
+            value = _clean_sensor(sensor_data.get(name))
+            if value in model.known_categories.get(name, frozenset()):
+                usable += 1
+        total = len(model.numeric) + len(model.categorical)
+        return total > 0 and usable >= math.ceil(total * 0.75)

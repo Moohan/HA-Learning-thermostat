@@ -59,7 +59,11 @@ requires an error of no more than 1 °C (1.8 °F) on those held-out observations
 This is evidence about manual setpoint prediction, not proof of comfort or
 energy savings. Models are trained on up to 2,000 observations from the last
 180 days and expire after 90 days without a recent training observation.
-Diagnostics report the evaluation outcome, sample counts and error.
+If fewer than 75% of a selected context model's sensor features are currently
+usable (including previously unseen categorical states), the integration falls
+back to an independently validated time-based or constant model. If that simpler
+model did not meet the error threshold, automatic prediction abstains entirely.
+Diagnostics report the evaluation outcome, sample counts, error and fallback.
 
 ## Development
 
