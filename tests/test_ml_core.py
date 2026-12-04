@@ -195,3 +195,45 @@ def test_screening_detects_nonlinear_and_supported_categories():
     numeric, categorical = select_context_features(frame, target, ["nonlinear"], ["category"])
     assert numeric == ["nonlinear"]
     assert categorical == ["category"]
+
+
+def test_recency_weights_have_expected_half_life():
+    import pandas as pd
+
+    from custom_components.learning_thermostat.ml_core import recency_weights
+
+    reference = pd.Timestamp("2026-12-01T00:00:00Z")
+    timestamps = pd.Series([reference, reference - pd.Timedelta(days=45),
+                            reference - pd.Timedelta(days=90)])
+    assert list(recency_weights(timestamps, reference)) == pytest.approx([1, 0.5, 0.25])
+
+
+async def test_recency_adapts_constant_model(hass, tmp_path):
+    """Recent stable preferences should outweigh older observations."""
+    path = str(tmp_path / "training.csv")
+    store = TrainingStore(path, [])
+    now = dt_util.utcnow()
+
+    def write():
+        for i in range(40):
+            store.append({"timestamp": (now - timedelta(days=150-i)).isoformat(),
+                          "target_temperature": 19})
+        for i in range(40):
+            store.append({"timestamp": (now - timedelta(days=40-i)).isoformat(),
+                          "target_temperature": 21})
+
+    await hass.async_add_executor_job(write)
+    model = MLCore(hass, path, str(tmp_path / "model.joblib"), feature_names=[])
+    assert await model.async_train_model()
+    assert model.quality["strategy"] == "median"
+    assert await model.async_predict_temperature({}) == pytest.approx(21)
+
+
+def test_median_estimator_honours_sample_weights():
+    """Regression test for the actual supported scikit-learn estimator."""
+    import pandas as pd
+
+    frame = pd.DataFrame({"time_sin": [0, 0, 0], "time_cos": [1, 1, 1], "day_of_week": [0, 1, 2]})
+    model = MLCore._pipeline("median", [], [])
+    model.fit(frame, [18, 20, 22], regressor__sample_weight=[1, 1, 8])
+    assert model.predict(frame)[0] == pytest.approx(22)
