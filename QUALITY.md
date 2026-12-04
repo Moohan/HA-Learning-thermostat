@@ -31,7 +31,6 @@ Do not claim a rule is complete merely because a file or stub exists. Reassess
 against the official rules and tests after each phase. No external network,
 reauthentication or discovery is expected for a local helper.
 
-## Known release blocker
+## Licence
 
-The repository currently lacks a software licence. HACS validation reports this;
-a licence must be selected by the repository owner before distribution.
+MIT; see [LICENSE](LICENSE).

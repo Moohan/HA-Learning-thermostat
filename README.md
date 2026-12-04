@@ -44,3 +44,7 @@ validation.
 ## AI Disclaimer
 
 This project was vibe coded with the assistance of Google Jules / Google Gemini.
+
+## Licence
+
+[MIT](LICENSE).
