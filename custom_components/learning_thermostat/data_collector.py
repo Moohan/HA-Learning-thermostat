@@ -10,9 +10,8 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.util import dt as dt_util
 from homeassistant.helpers.event import async_track_state_change_event
-from homeassistant.const import ATTR_TEMPERATURE, STATE_UNAVAILABLE, STATE_UNKNOWN
 
-from .utils import sanitize_entity_id_for_feature
+from .utils import changed_setpoint, is_direct_user_action, sanitize_entity_id_for_feature
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -61,45 +60,39 @@ class DataCollector:
         old_state = event.data.get("old_state")
         new_state = event.data.get("new_state")
 
-        if old_state is None or new_state is None:
-            return
-
-        old_temp = old_state.attributes.get(ATTR_TEMPERATURE)
-        new_temp = new_state.attributes.get(ATTR_TEMPERATURE)
-
+        temperature = changed_setpoint(old_state, new_state)
         if (
             self.learning_enabled
-            and old_temp != new_temp
-            and new_state.state not in (STATE_UNKNOWN, STATE_UNAVAILABLE)
-            and new_temp is not None
-            and event.context.user_id is not None
+            and temperature is not None
+            and is_direct_user_action(event.context)
         ):
-            _LOGGER.info(
-                "Initial learning: Target temp for %s changed to %s. Collecting data.",
-                self._climate_entity_id,
-                new_temp,
-            )
+            row = self._snapshot(temperature)
             self._entry.async_create_background_task(
-                self.hass, self.async_collect_data_point(new_temp), "collect_data_point"
+                self.hass, self._async_save_row(row), "collect_data_point"
             )
 
+    @callback
+    def _snapshot(self, target_temperature: float) -> dict[str, str | float]:
+        """Capture sensor states immediately on the event loop."""
+        row: dict[str, str | float] = {"timestamp": dt_util.utcnow().isoformat()}
+        for entity_id, feature in zip(self._sensor_entity_ids, self._feature_names, strict=True):
+            state = self.hass.states.get(entity_id)
+            row[feature] = state.state if state else "unknown"
+        row["target_temperature"] = target_temperature
+        return row
+
     async def async_collect_data_point(self, target_temperature: float) -> None:
-        """Public method to collect and store a single data point from all sensors."""
+        """Collect and persist a validated observation."""
         try:
             target_temperature = float(target_temperature)
         except (TypeError, ValueError):
             return
         if not math.isfinite(target_temperature):
             return
-        data_row: dict[str, str | float] = {"timestamp": dt_util.utcnow().isoformat()}
+        await self._async_save_row(self._snapshot(target_temperature))
 
-        for i, entity_id in enumerate(self._sensor_entity_ids):
-            state = self.hass.states.get(entity_id)
-            feature_name = self._feature_names[i]
-            data_row[feature_name] = state.state if state else "unknown"
-
-        data_row["target_temperature"] = target_temperature
-
+    async def _async_save_row(self, data_row: dict[str, str | float]) -> None:
+        """Persist a captured observation and count successful writes only."""
         try:
             await self.hass.async_add_executor_job(self._store.append, data_row)
         except (OSError, ValueError, csv.Error):

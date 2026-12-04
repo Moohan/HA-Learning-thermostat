@@ -25,6 +25,7 @@ def thermostat(hass):
     )
     entity = LearningThermostat(entry, "climate.target", timedelta(minutes=60), UnitOfTemperature.CELSIUS)
     entity.hass = hass
+    hass.states.async_set("climate.target", "heat", {"temperature": 20.0})
     entity._attr_available = True
     entity.async_write_ha_state = Mock()
     entity._async_set_target_climate_temp = AsyncMock()
@@ -65,3 +66,40 @@ async def test_in_flight_prediction_discarded(thermostat, disable):
     release.set()
     await task
     thermostat._async_set_target_climate_temp.assert_not_awaited()
+
+
+async def test_underlying_off_prevents_control(thermostat, hass):
+    thermostat._attr_preset_mode = PRESET_CONTROLLING
+    hass.states.async_set("climate.target", "off", {"temperature": 20.0})
+    await thermostat._async_prediction_loop()
+    thermostat._async_set_target_climate_temp.assert_not_awaited()
+
+
+async def test_external_change_suspends_control(thermostat, hass):
+    from homeassistant.core import Context, Event, State
+
+    thermostat._attr_preset_mode = PRESET_CONTROLLING
+    thermostat._async_target_climate_state_listener(Event(
+        "state_changed",
+        {"old_state": State("climate.target", "heat", {"temperature": 20}),
+         "new_state": State("climate.target", "heat", {"temperature": 21})},
+        context=Context(),
+    ))
+    assert thermostat._is_override_active
+    await thermostat._async_prediction_loop()
+    thermostat._async_set_target_climate_temp.assert_not_awaited()
+
+
+async def test_prediction_echo_does_not_suspend_control(thermostat):
+    from homeassistant.core import Context, Event, State
+
+    thermostat._attr_preset_mode = PRESET_CONTROLLING
+    await thermostat._async_prediction_loop()
+    context = thermostat._async_set_target_climate_temp.call_args.kwargs["context"]
+    thermostat._async_target_climate_state_listener(Event(
+        "state_changed",
+        {"old_state": State("climate.target", "heat", {"temperature": 20}),
+         "new_state": State("climate.target", "heat", {"temperature": 22})},
+        context=Context(parent_id=context.id),
+    ))
+    assert not thermostat._is_override_active

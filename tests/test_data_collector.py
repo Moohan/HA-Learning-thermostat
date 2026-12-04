@@ -1,0 +1,45 @@
+"""Check training labels and persistence independently of the predictor."""
+
+from unittest.mock import Mock
+
+import pytest
+
+from homeassistant.core import Context, Event, State
+
+from custom_components.learning_thermostat.data_collector import DataCollector
+from custom_components.learning_thermostat.storage import read_training_snapshot
+
+
+@pytest.mark.parametrize(
+    ("context", "enabled", "old", "new", "expected"),
+    [
+        (Context(user_id="user"), True, 20, 21, True),
+        (Context(user_id="user", parent_id="parent"), True, 20, 21, False),
+        (Context(), True, 20, 21, False),
+        (Context(user_id="user"), False, 20, 21, False),
+        (Context(user_id="user"), True, 20, 20, False),
+        (Context(user_id="user"), True, None, 21, False),
+    ],
+)
+async def test_learning_event(hass, tmp_path, context, enabled, old, new, expected):
+    entry = Mock()
+    # Schedule real tasks as tracked foreground work for deterministic testing.
+    entry.async_create_background_task.side_effect = lambda hass, coro, name: hass.async_create_task(coro, name)
+    path = str(tmp_path / "training.csv")
+    collector = DataCollector(hass, "climate.target", ["sensor.outside"], path, entry=entry)
+    await collector.async_setup()
+    collector.learning_enabled = enabled
+    hass.states.async_set("sensor.outside", "7")
+    collector._async_handle_initial_learning_state_change(Event(
+        "state_changed",
+        {"old_state": State("climate.target", "heat", {"temperature": old}),
+         "new_state": State("climate.target", "heat", {"temperature": new})},
+        context=context,
+    ))
+    hass.states.async_set("sensor.outside", "9")
+    await hass.async_block_till_done()
+    content = await hass.async_add_executor_job(read_training_snapshot, path)
+    assert len(content.splitlines()) == (2 if expected else 1)
+    if expected:
+        assert ",7,21.0" in content
+    collector.stop()

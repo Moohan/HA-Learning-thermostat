@@ -33,7 +33,12 @@ underlying thermostat's HVAC mode or directly switch heating equipment on or off
 
 Existing saved control modes are restored. A manual temperature override suspends
 automatic predictions for the configured duration, including after restart if the
-override is still active. Control requires a trained model, a valid target and an
+override is still active. External setpoint changes, including other automations and physical thermostat
+adjustments, pause automatic control. Only changes with a direct HA user context
+are used as training labels; integrations that do not preserve user context cannot
+reliably distinguish physical adjustments from automation commands.
+Control also pauses while the underlying thermostat is off.
+Control requires a trained model, a valid target and an
 explicit controlling preset.
 
 ## Development

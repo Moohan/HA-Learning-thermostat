@@ -1,5 +1,6 @@
 """Climate platform for the Learning Thermostat integration."""
 import asyncio
+from collections import deque
 import logging
 import math
 from datetime import timedelta
@@ -29,7 +30,7 @@ from homeassistant.helpers.restore_state import RestoreEntity
 
 from . import LearningThermostatConfigEntry
 from .const import DOMAIN
-from .utils import sanitize_entity_id_for_feature, get_entry_config
+from .utils import changed_setpoint, sanitize_entity_id_for_feature, get_entry_config
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -141,6 +142,7 @@ class LearningThermostat(ClimateEntity, RestoreEntity):
         self._prediction_lock = asyncio.Lock()
         self._control_lock = asyncio.Lock()
         self._control_revision = 0
+        self._prediction_contexts: deque[str] = deque(maxlen=64)
 
     async def async_added_to_hass(self) -> None:
         """Run when entity about to be added."""
@@ -231,22 +233,18 @@ class LearningThermostat(ClimateEntity, RestoreEntity):
         new_state = event.data.get("new_state")
         old_state = event.data.get("old_state")
 
-        if (
-            new_state
-            and old_state
-            and new_state.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN)
-            and event.context.user_id is not None
-            and new_state.attributes.get(ATTR_TEMPERATURE) is not None
-            and new_state.attributes.get(ATTR_TEMPERATURE)
-            != old_state.attributes.get(ATTR_TEMPERATURE)
-        ):
-            # Manual change on target entity - sync and start override
-            _LOGGER.debug(
-                "%s: Manual change detected on target entity. Starting override.",
-                self.name,
-            )
+        if old_state and new_state and old_state.state != new_state.state:
             self._control_revision += 1
-            self._attr_target_temperature = new_state.attributes.get(ATTR_TEMPERATURE)
+
+        temperature = changed_setpoint(old_state, new_state)
+        if (
+            temperature is not None
+            and event.context.id not in self._prediction_contexts
+            and event.context.parent_id not in self._prediction_contexts
+        ):
+            # Prefer an external command over our own prediction, regardless of
+            # whether its integration can preserve the original user context.
+            self._control_revision += 1
             self._is_override_active = True
             self._override_end_time = dt_util.now() + self._override_duration
 
@@ -360,8 +358,11 @@ class LearningThermostat(ClimateEntity, RestoreEntity):
 
     async def _async_predict_and_control(self) -> None:
         """Obtain a prediction and recheck eligibility before sending it."""
+        target = self.hass.states.get(self._target_climate_entity)
         if (
-            not self._control_enabled()
+            not target
+            or target.state in (HVACMode.OFF, STATE_UNKNOWN, STATE_UNAVAILABLE)
+            or not self._control_enabled()
             or not self._ml_core.is_trained
             or not self.available
         ):
@@ -402,7 +403,12 @@ class LearningThermostat(ClimateEntity, RestoreEntity):
                     self.max_temp,
                     self.target_temperature_step,
                 )
-                await self._async_set_target_climate_temp(temperature, context=Context())
+                target = self.hass.states.get(self._target_climate_entity)
+                if not target or target.state in (HVACMode.OFF, STATE_UNKNOWN, STATE_UNAVAILABLE):
+                    return
+                context = Context()
+                self._prediction_contexts.append(context.id)
+                await self._async_set_target_climate_temp(temperature, context=context)
             except (HomeAssistantError, TypeError, ValueError) as err:
                 _LOGGER.debug("Could not apply predicted temperature: %s", err)
                 self.async_write_ha_state()

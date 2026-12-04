@@ -1,9 +1,10 @@
 """Utility functions for the Learning Thermostat integration."""
 from typing import Any
+import math
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.components.climate import ClimateEntityFeature
-from homeassistant.const import ATTR_SUPPORTED_FEATURES, STATE_UNKNOWN, STATE_UNAVAILABLE
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.const import ATTR_SUPPORTED_FEATURES, ATTR_TEMPERATURE, STATE_UNKNOWN, STATE_UNAVAILABLE
+from homeassistant.core import Context, HomeAssistant, State, callback
 from homeassistant.helpers import entity_registry as er
 
 from .const import DOMAIN
@@ -43,3 +44,23 @@ def target_error(
     if require_available and features is None:
         return "unsupported_target"
     return None
+
+
+def changed_setpoint(old: State | None, new: State | None) -> float | None:
+    """Identify a finite temperature change between two available states."""
+    if old is None or new is None:
+        return None
+    if old.state in (STATE_UNKNOWN, STATE_UNAVAILABLE) or new.state in (STATE_UNKNOWN, STATE_UNAVAILABLE):
+        return None
+    previous = old.attributes.get(ATTR_TEMPERATURE)
+    current = new.attributes.get(ATTR_TEMPERATURE)
+    if not isinstance(previous, (int, float)) or not isinstance(current, (int, float)):
+        return None
+    if not math.isfinite(previous) or not math.isfinite(current) or current == previous:
+        return None
+    return float(current)
+
+
+def is_direct_user_action(context: Context) -> bool:
+    """Exclude chained automation actions from training labels."""
+    return context.user_id is not None and context.parent_id is None
