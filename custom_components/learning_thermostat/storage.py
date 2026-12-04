@@ -1,0 +1,70 @@
+"""Thread-safe CSV training data, with schema-preserving migrations."""
+
+from collections.abc import Mapping, Sequence
+import csv
+import os
+from pathlib import Path
+import tempfile
+from threading import RLock
+
+# File operations are brief and executor-only. Sharing the lock across entries
+# also protects against a previous entry's executor finishing after a reload.
+_STORAGE_LOCK = RLock()
+
+
+class TrainingStore:
+    """Maintain a CSV whose header matches every row."""
+
+    def __init__(self, path: str, features: Sequence[str]) -> None:
+        self.path = Path(path)
+        self.fields = ["timestamp", *dict.fromkeys(features), "target_temperature"]
+
+    def initialise(self) -> None:
+        """Create or extend the schema without discarding historical columns."""
+        with _STORAGE_LOCK:
+            self._ensure_schema()
+
+    def _ensure_schema(self) -> list[str]:
+        if not self.path.exists() or self.path.stat().st_size == 0:
+            self._replace(self.fields, [])
+            return self.fields
+        with self.path.open(encoding="utf-8", newline="") as file:
+            reader = csv.DictReader(file)
+            old = reader.fieldnames or []
+            if (
+                len(old) != len(set(old))
+                or not {"timestamp", "target_temperature"}.issubset(old)
+            ):
+                raise ValueError("Invalid training CSV header; original file retained")
+            fields = list(dict.fromkeys([*old, *self.fields]))
+            if fields == old:
+                return fields
+            rows = list(reader)
+            if any(None in row or None in row.values() for row in rows):
+                raise ValueError("Malformed training CSV; original file retained")
+        self._replace(fields, rows)
+        return fields
+
+    def _replace(self, fields: list[str], rows: Sequence[Mapping[str, str]]) -> None:
+        """Replace the file atomically, retaining the original if writing fails."""
+        temp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", newline="", dir=self.path.parent,
+                delete=False,
+            ) as file:
+                temp_path = Path(file.name)
+                writer = csv.DictWriter(file, fieldnames=fields)
+                writer.writeheader()
+                writer.writerows(rows)
+            os.replace(temp_path, self.path)
+        finally:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
+
+    def append(self, row: Mapping[str, str | float]) -> None:
+        """Append using the actual stored header, not the active sensor order."""
+        with _STORAGE_LOCK:
+            fields = self._ensure_schema()
+            with self.path.open("a", encoding="utf-8", newline="") as file:
+                csv.DictWriter(file, fieldnames=fields).writerow(row)

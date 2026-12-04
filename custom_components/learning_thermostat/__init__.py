@@ -56,7 +56,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: LearningThermostatConfig
             ):
                 sensor_entities.add(entity.entity_id)
 
-    sensor_entities = list(sensor_entities)
+    sensor_entities = sorted(sensor_entities)
     _LOGGER.info("Monitoring sensors: %s", sensor_entities)
 
     # --- Initialize ML Core and Data Collector ---
