@@ -12,7 +12,7 @@ from homeassistant.helpers.entity_registry import async_get as async_get_entity_
 
 from .data_collector import DataCollector
 from .ml_core import MLCore
-from .utils import get_entry_config
+from .utils import get_entry_config, sanitize_entity_id_for_feature
 
 @dataclass
 class LearningThermostatData:
@@ -63,7 +63,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: LearningThermostatConfig
     data_path = hass.config.path(f"learning_thermostat_{entry.entry_id}.csv")
     model_path = hass.config.path(f"learning_thermostat_{entry.entry_id}.joblib")
 
-    ml_core = MLCore(hass, data_path, model_path)
+    ml_core = MLCore(
+        hass, data_path, model_path,
+        feature_names=[sanitize_entity_id_for_feature(eid) for eid in sensor_entities],
+    )
     await ml_core.async_initialize()
 
     @callback

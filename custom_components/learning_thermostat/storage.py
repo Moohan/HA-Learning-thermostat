@@ -68,3 +68,9 @@ class TrainingStore:
             fields = self._ensure_schema()
             with self.path.open("a", encoding="utf-8", newline="") as file:
                 csv.DictWriter(file, fieldnames=fields).writerow(row)
+
+
+def read_training_snapshot(path: str) -> str:
+    """Read a consistent training file while excluding concurrent appends."""
+    with _STORAGE_LOCK:
+        return Path(path).read_text(encoding="utf-8")

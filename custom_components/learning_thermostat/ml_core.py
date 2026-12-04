@@ -1,165 +1,215 @@
-"""Machine Learning core for the Learning Thermostat integration."""
+"""Train and predict using a consistent, versioned feature schema."""
+
+import asyncio
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from io import StringIO
 import logging
+import math
 import os
+from pathlib import Path
+import tempfile
+
 import joblib
-import pandas as pd
 import numpy as np
-from sklearn.ensemble import RandomForestRegressor
-from sklearn.preprocessing import OneHotEncoder
+import pandas as pd
 from sklearn.compose import ColumnTransformer
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.impute import SimpleImputer
 from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder
 
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
 
+from .storage import read_training_snapshot
+
 _LOGGER = logging.getLogger(__name__)
+MODEL_VERSION = 1
+MIN_SAMPLES = 20
+TIME_FEATURES = ("time_sin", "time_cos", "day_of_week")
+MISSING_VALUES = {"", "unknown", "unavailable", "nan", "none"}
+
+
+@dataclass(frozen=True)
+class TrainedModel:
+    """Immutable reference to a fitted pipeline and its preprocessing schema."""
+
+    version: int
+    features: tuple[str, ...]
+    timezone: str
+    numeric: tuple[str, ...]
+    categorical: tuple[str, ...]
+    pipeline: Pipeline
+
+
+def _clean_sensor(value: object) -> str | None:
+    """Normalise missing HA state values before inferring feature types."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    return None if text.lower() in MISSING_VALUES else text
+
+
+def _feature_frame(
+    data: pd.DataFrame,
+    timestamps: pd.Series,
+    numeric: Sequence[str],
+    categorical: Sequence[str],
+    timezone: str,
+) -> pd.DataFrame:
+    """Apply exactly the same feature transformations at train and predict time."""
+    frame = pd.DataFrame(index=data.index)
+    for name in numeric:
+        values = data.get(name, pd.Series(None, index=data.index, dtype=object))
+        frame[name] = pd.to_numeric(values.map(_clean_sensor), errors="coerce")
+        frame[name] = frame[name].replace([np.inf, -np.inf], np.nan)
+    for name in categorical:
+        values = data.get(name, pd.Series(None, index=data.index, dtype=object))
+        frame[name] = values.map(_clean_sensor).fillna("__missing__").astype(str)
+    local = timestamps.dt.tz_convert(timezone)
+    seconds = local.dt.hour * 3600 + local.dt.minute * 60 + local.dt.second
+    frame["time_sin"] = np.sin(2 * np.pi * seconds / 86400)
+    frame["time_cos"] = np.cos(2 * np.pi * seconds / 86400)
+    frame["day_of_week"] = local.dt.dayofweek
+    return frame
+
 
 class MLCore:
-    """Manages the machine learning model."""
+    """Own a model snapshot; run CPU and file work outside the event loop."""
 
-    def __init__(self, hass: HomeAssistant, data_path: str, model_path: str):
-        """Initialize the ML core."""
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        data_path: str,
+        model_path: str,
+        *,
+        feature_names: Sequence[str],
+    ) -> None:
         self.hass = hass
         self._data_path = data_path
-        self._model_path = model_path
-        self.model = None
-        self.is_trained = False
+        self._model_path = Path(model_path)
+        self._features = tuple(sorted(set(feature_names)))
+        self._timezone = str(hass.config.time_zone)
+        self._model: TrainedModel | None = None
+        self._train_lock = asyncio.Lock()
 
-    async def async_initialize(self):
-        """Perform async initialization of the ML core."""
-        await self.hass.async_add_executor_job(self._load_model)
+    @property
+    def is_trained(self) -> bool:
+        """Whether a compatible fitted model is available."""
+        return self._model is not None
 
-    def _load_model(self):
-        """Load the trained model from a file."""
-        if os.path.exists(self._model_path):
-            try:
-                self.model = joblib.load(self._model_path)
-                self.is_trained = True
-                _LOGGER.info("Successfully loaded pre-trained model.")
-            except Exception as e:
-                _LOGGER.error("Error loading model: %s", e)
-        else:
-            _LOGGER.info("No pre-trained model found. Waiting for training.")
+    async def async_initialize(self) -> None:
+        """Load a model only if its version and active features match."""
+        self._model = await self.hass.async_add_executor_job(self._load_model)
 
-    def _ensure_numeric_features(
-        self, df: pd.DataFrame, ignore_cols: list[str] | None = None
-    ) -> pd.DataFrame:
-        """Ensure all columns except ignored ones are numeric if possible."""
-        if ignore_cols is None:
-            ignore_cols = []
-        for col in df.columns:
-            if col not in ignore_cols:
-                coerced = pd.to_numeric(df[col], errors="coerce")
-                if coerced.notna().any():
-                    df[col] = coerced
-        return df
-
-    async def async_train_model(self):
-        """Train the machine learning model from the collected data."""
-        return await self.hass.async_add_executor_job(self._train_model_sync)
-
-    def _train_model_sync(self):
-        """Synchronous method to handle the CPU-bound training task."""
-        _LOGGER.info("Starting model training...")
-
-        if not os.path.exists(self._data_path):
-            _LOGGER.warning("Data file not found. Cannot train model.")
-            return False
-
-        try:
-            df = pd.read_csv(self._data_path)
-            df = self._ensure_numeric_features(df, ignore_cols=["timestamp"])
-        except Exception as e:
-            _LOGGER.error("Error reading data file: %s", e)
-            return False
-
-        if len(df) < 20:
-            _LOGGER.info("Not enough data to train. Have %d, need 20.", len(df))
-            return False
-
-        # --- Feature Engineering ---
-        # Convert UTC timestamps to local time for schedule alignment
-        df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True).dt.tz_convert(
-            self.hass.config.time_zone
-        )
-
-        # Cyclical time feature
-        seconds_from_midnight = (
-            df["timestamp"].dt.hour * 3600
-            + df["timestamp"].dt.minute * 60
-            + df["timestamp"].dt.second
-        )
-        seconds_in_day = 24 * 60 * 60
-        df["time_sin"] = np.sin(2 * np.pi * seconds_from_midnight / seconds_in_day)
-        df["time_cos"] = np.cos(2 * np.pi * seconds_from_midnight / seconds_in_day)
-
-        df["day_of_week"] = df["timestamp"].dt.dayofweek
-        df = df.drop("timestamp", axis=1)
-
-        y = df["target_temperature"]
-        X = df.drop("target_temperature", axis=1)
-
-        categorical_features = X.select_dtypes(include=["object", "category"]).columns
-        numerical_features = X.select_dtypes(include=["number"]).columns
-
-        # --- Model Pipeline ---
-        preprocessor = ColumnTransformer(
-            transformers=[
-                ("num", "passthrough", numerical_features),
-                ("cat", OneHotEncoder(handle_unknown="ignore"), categorical_features),
-            ]
-        )
-
-        self.model = Pipeline(
-            steps=[
-                ("preprocessor", preprocessor),
-                ("regressor", RandomForestRegressor(n_estimators=100, random_state=42)),
-            ]
-        )
-
-        try:
-            self.model.fit(X, y)
-            _LOGGER.info("Model training completed successfully.")
-        except Exception as e:
-            _LOGGER.error("Error during model training: %s", e)
-            return False
-
-        try:
-            joblib.dump(self.model, self._model_path)
-            _LOGGER.info("Model saved to %s", self._model_path)
-            self.is_trained = True
-            return True
-        except Exception as e:
-            _LOGGER.error("Error saving model: %s", e)
-            return False
-
-    async def async_predict_temperature(self, sensor_data: dict):
-        """Predict the target temperature based on current sensor data."""
-        if not self.is_trained or self.model is None:
-            _LOGGER.warning("Prediction requested, but model is not trained.")
+    def _load_model(self) -> TrainedModel | None:
+        if not self._model_path.exists():
             return None
-        
-        return await self.hass.async_add_executor_job(self._predict_temperature_sync, sensor_data)
-
-    def _predict_temperature_sync(self, sensor_data: dict):
-        """Synchronous method for CPU-bound prediction."""
         try:
-            df = pd.DataFrame([sensor_data])
-            # Align ignored columns with training path for consistency
-            df = self._ensure_numeric_features(df, ignore_cols=["timestamp"])
+            model = joblib.load(self._model_path)
+            if (
+                isinstance(model, TrainedModel)
+                and model.version == MODEL_VERSION
+                and model.features == self._features
+                and model.timezone == self._timezone
+            ):
+                return model
+            _LOGGER.info("Saved model schema has changed; retraining is required")
+        except Exception:
+            _LOGGER.warning("Could not load saved thermostat model; retraining is required", exc_info=True)
+        return None
 
-            # --- Feature Engineering (must match training) ---
-            # Use local time for feature extraction to align with user schedules
-            now = dt_util.now()
-            seconds_from_midnight = now.hour * 3600 + now.minute * 60 + now.second
-            seconds_in_day = 24 * 60 * 60
-            df['time_sin'] = np.sin(2 * np.pi * seconds_from_midnight / seconds_in_day)
-            df['time_cos'] = np.cos(2 * np.pi * seconds_from_midnight / seconds_in_day)
-            df['day_of_week'] = now.weekday()
+    async def async_train_model(self) -> bool:
+        """Serialize retraining and publish only successfully persisted models."""
+        async with self._train_lock:
+            model = await self.hass.async_add_executor_job(self._train_model_sync)
+            if model is None:
+                return False
+            try:
+                await self.hass.async_add_executor_job(self._save_model, model)
+            except Exception:
+                _LOGGER.exception("Could not save trained thermostat model")
+                return False
+            self._model = model
+            return True
 
-            prediction = self.model.predict(df)
-            _LOGGER.info("Predicted temperature: %s", prediction[0])
-            return prediction[0]
-        except Exception as e:
-            _LOGGER.error("Error during prediction: %s", e)
+    def _train_model_sync(self) -> TrainedModel | None:
+        try:
+            raw = read_training_snapshot(self._data_path)
+            data = pd.read_csv(StringIO(raw), dtype=str, keep_default_na=False)
+            target = pd.to_numeric(data["target_temperature"], errors="coerce")
+            timestamps = pd.to_datetime(data["timestamp"], utc=True, errors="coerce", format="mixed")
+            valid = target.notna() & np.isfinite(target) & timestamps.notna()
+            data, target, timestamps = data.loc[valid], target.loc[valid], timestamps.loc[valid]
+            if len(data) < MIN_SAMPLES:
+                _LOGGER.debug("Need %d valid training observations; have %d", MIN_SAMPLES, len(data))
+                return None
+
+            numeric: list[str] = []
+            categorical: list[str] = []
+            for name in self._features:
+                if name not in data:
+                    continue
+                values = data[name].map(_clean_sensor).dropna()
+                if values.empty:
+                    continue
+                if pd.to_numeric(values, errors="coerce").notna().all():
+                    numeric.append(name)
+                else:
+                    categorical.append(name)
+
+            frame = _feature_frame(data, timestamps, numeric, categorical, self._timezone)
+            preprocessor = ColumnTransformer(
+                [
+                    ("num", SimpleImputer(strategy="median", keep_empty_features=True), [*numeric, *TIME_FEATURES]),
+                    ("cat", OneHotEncoder(handle_unknown="ignore"), categorical),
+                ]
+            )
+            pipeline = Pipeline(
+                [
+                    ("preprocessor", preprocessor),
+                    ("regressor", RandomForestRegressor(n_estimators=100, random_state=42, n_jobs=1)),
+                ]
+            )
+            pipeline.fit(frame, target)
+            return TrainedModel(
+                MODEL_VERSION, self._features, self._timezone,
+                tuple(numeric), tuple(categorical), pipeline,
+            )
+        except FileNotFoundError:
+            _LOGGER.debug("No thermostat training data yet")
+        except Exception:
+            _LOGGER.exception("Could not train thermostat model")
+        return None
+
+    def _save_model(self, model: TrainedModel) -> None:
+        """Write the model atomically without destroying the previous snapshot."""
+        temp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=self._model_path.parent, delete=False) as file:
+                temp_path = Path(file.name)
+            joblib.dump(model, temp_path)
+            os.replace(temp_path, self._model_path)
+        finally:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
+
+    async def async_predict_temperature(self, sensor_data: Mapping[str, str]) -> float | None:
+        """Predict with the currently published model, even during retraining."""
+        model = self._model
+        if model is None:
+            return None
+        return await self.hass.async_add_executor_job(self._predict_temperature_sync, model, dict(sensor_data))
+
+    @staticmethod
+    def _predict_temperature_sync(model: TrainedModel, sensor_data: dict[str, str]) -> float | None:
+        try:
+            data = pd.DataFrame([sensor_data])
+            timestamps = pd.Series(pd.to_datetime([dt_util.utcnow()], utc=True))
+            frame = _feature_frame(data, timestamps, model.numeric, model.categorical, model.timezone)
+            result = float(model.pipeline.predict(frame)[0])
+            return result if math.isfinite(result) else None
+        except Exception:
+            _LOGGER.debug("Could not predict thermostat temperature", exc_info=True)
             return None
