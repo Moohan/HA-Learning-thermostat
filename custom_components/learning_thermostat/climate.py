@@ -146,6 +146,8 @@ class LearningThermostat(ClimateEntity, RestoreEntity):
         self._last_automatic_attempt: datetime | None = None
         self._minimum_auto_delta = 0.9 if temperature_unit == UnitOfTemperature.FAHRENHEIT else 0.5
         self._prediction_contexts: deque[str] = deque(maxlen=64)
+        self._recommended_temperature: float | None = None
+        self._recommendation_status = "waiting_for_model"
 
     async def async_added_to_hass(self) -> None:
         """Run when entity about to be added."""
@@ -189,6 +191,8 @@ class LearningThermostat(ClimateEntity, RestoreEntity):
                     self._override_end_time = restored_end
                     self._is_override_active = True
 
+        if self._attr_hvac_mode == HVACMode.OFF:
+            self._clear_recommendation("off")
         self._sync_learning_mode()
 
         self.async_on_remove(
@@ -234,6 +238,7 @@ class LearningThermostat(ClimateEntity, RestoreEntity):
             )
         else:
             self._attr_current_temperature = None
+            self._clear_recommendation("off" if self._attr_hvac_mode == HVACMode.OFF else "target_unavailable")
         self.async_write_ha_state()
 
     @callback
@@ -244,6 +249,8 @@ class LearningThermostat(ClimateEntity, RestoreEntity):
 
         if old_state and new_state and old_state.state != new_state.state:
             self._control_revision += 1
+            if self._attr_hvac_mode == HVACMode.AUTO:
+                self._clear_recommendation("pending")
 
         temperature = changed_setpoint(old_state, new_state)
         if (
@@ -254,6 +261,8 @@ class LearningThermostat(ClimateEntity, RestoreEntity):
             # Prefer an external command over our own prediction, regardless of
             # whether its integration can preserve the original user context.
             self._control_revision += 1
+            if self._attr_hvac_mode == HVACMode.AUTO:
+                self._clear_recommendation("pending")
             self._is_override_active = True
             self._override_end_time = dt_util.now() + self._override_duration
 
@@ -277,6 +286,8 @@ class LearningThermostat(ClimateEntity, RestoreEntity):
             "model_trained": self._ml_core.is_trained,
             "is_override_active": self._is_override_active,
             "operating_preset": self._attr_preset_mode,
+            "recommendation_status": self._recommendation_status,
+            "recommended_temperature": self._recommended_temperature,
         }
         if self._is_override_active and self._override_end_time:
             attrs["override_ends_at"] = self._override_end_time.isoformat()
@@ -299,6 +310,9 @@ class LearningThermostat(ClimateEntity, RestoreEntity):
 
         # Invalidate a prediction immediately, before waiting for any active write.
         self._control_revision += 1
+        if self._attr_hvac_mode == HVACMode.AUTO:
+            self._clear_recommendation("pending")
+            self.async_write_ha_state()
         async with self._control_lock:
             context = self.context
             direct = context is not None and is_direct_user_action(context)
@@ -319,6 +333,7 @@ class LearningThermostat(ClimateEntity, RestoreEntity):
             raise ServiceValidationError("Unsupported HVAC mode")
         self._control_revision += 1
         self._attr_hvac_mode = HVACMode(hvac_mode)
+        self._clear_recommendation("off" if hvac_mode == HVACMode.OFF else "pending")
         self._sync_learning_mode()
         await self._async_update_prediction_task()
         self.async_write_ha_state()
@@ -362,7 +377,7 @@ class LearningThermostat(ClimateEntity, RestoreEntity):
             self._prediction_task()
             self._prediction_task = None
 
-        if self._control_enabled():
+        if self._attr_hvac_mode == HVACMode.AUTO:
             self._prediction_task = async_track_time_interval(
                 self.hass, self._async_prediction_loop, SCAN_INTERVAL
             )
@@ -374,25 +389,31 @@ class LearningThermostat(ClimateEntity, RestoreEntity):
         async with self._prediction_lock:
             await self._async_predict_and_control()
 
+    @callback
+    def _clear_recommendation(self, status: str) -> None:
+        """Clear obsolete advice and record why it is unavailable."""
+        self._recommended_temperature = None
+        self._recommendation_status = status
+
     async def _async_predict_and_control(self) -> None:
         """Obtain a prediction and recheck eligibility before sending it."""
         target = self.hass.states.get(self._target_climate_entity)
-        if (
-            not target
-            or target.state in (HVACMode.OFF, STATE_UNKNOWN, STATE_UNAVAILABLE)
-            or not self._control_enabled()
-            or not self._ml_core.is_trained
-            or not self.available
-            or self._automatic_cooldown_active()
-        ):
+        if self._attr_hvac_mode != HVACMode.AUTO:
+            self._clear_recommendation("off")
             return
-
-        if self._is_override_active:
-            if dt_util.now() < self._override_end_time:
-                return
-            else:
-                _LOGGER.info("%s: Manual override has ended.", self.name)
-                self._is_override_active = False
+        if not self.available or not target or target.state in (STATE_UNKNOWN, STATE_UNAVAILABLE):
+            self._clear_recommendation("target_unavailable")
+            self.async_write_ha_state()
+            return
+        if self._is_override_active and (
+            self._override_end_time is None or dt_util.now() >= self._override_end_time
+        ):
+            self._is_override_active = False
+            self._override_end_time = None
+        if not self._ml_core.is_trained:
+            self._clear_recommendation("waiting_for_model")
+            self.async_write_ha_state()
+            return
 
         sensor_data = {}
         for entity_id in self._sensor_entities:
@@ -401,43 +422,58 @@ class LearningThermostat(ClimateEntity, RestoreEntity):
             sensor_data[feature_name] = state.state if state else "unknown"
 
         revision = self._control_revision
-        predicted_temp = await self._ml_core.async_predict_temperature(sensor_data)
-
-        if predicted_temp is None:
-            self.async_write_ha_state()
+        try:
+            predicted_temp = await self._ml_core.async_predict_temperature(sensor_data)
+        except Exception:
+            _LOGGER.exception("Unable to refresh thermostat recommendation")
+            if revision == self._control_revision and self._attr_hvac_mode == HVACMode.AUTO:
+                self._clear_recommendation("prediction_failed")
+                self.async_write_ha_state()
             return
 
         async with self._control_lock:
-            if (
-                revision != self._control_revision
-                or not self._control_enabled()
-                or not self.available
-                or not self._ml_core.is_trained
-                or self._automatic_cooldown_active()
-                or self._is_override_active
-            ):
+            if revision != self._control_revision or self._attr_hvac_mode != HVACMode.AUTO:
+                return
+            if not self.available or not self._ml_core.is_trained:
+                self._clear_recommendation("waiting_for_model")
+                self.async_write_ha_state()
+                return
+            if predicted_temp is None:
+                self._clear_recommendation("insufficient_context")
+                self.async_write_ha_state()
                 return
             try:
                 temperature = normalise_temperature(
-                    float(predicted_temp),
-                    self.min_temp,
-                    self.max_temp,
+                    float(predicted_temp), self.min_temp, self.max_temp,
                     self.target_temperature_step,
                 )
-                target = self.hass.states.get(self._target_climate_entity)
-                if not target or target.state in (HVACMode.OFF, STATE_UNKNOWN, STATE_UNAVAILABLE):
-                    return
-                current = target.attributes.get(ATTR_TEMPERATURE)
-                if not isinstance(current, (float, int)) or not math.isfinite(current):
-                    return
-                minimum_delta = max(self._minimum_auto_delta, self.target_temperature_step)
-                if abs(temperature - current) + 1e-8 < minimum_delta:
-                    return
-                context = Context()
-                self._prediction_contexts.append(context.id)
-                # Rate-limit attempts, including failed writes, to avoid hammering
-                # unreliable devices or oscillating the heat demand.
-                self._last_automatic_attempt = dt_util.utcnow()
+            except (TypeError, ValueError):
+                self._clear_recommendation("invalid_prediction")
+                self.async_write_ha_state()
+                return
+
+            self._recommended_temperature = temperature
+            self._recommendation_status = "available"
+            self.async_write_ha_state()
+            target = self.hass.states.get(self._target_climate_entity)
+            if (
+                not self._control_enabled()
+                or self._is_override_active
+                or self._automatic_cooldown_active()
+                or not target
+                or target.state in (HVACMode.OFF, STATE_UNKNOWN, STATE_UNAVAILABLE)
+            ):
+                return
+            current = target.attributes.get(ATTR_TEMPERATURE)
+            if not isinstance(current, (float, int)) or not math.isfinite(current):
+                return
+            minimum_delta = max(self._minimum_auto_delta, self.target_temperature_step)
+            if abs(temperature - current) + 1e-8 < minimum_delta:
+                return
+            context = Context()
+            self._prediction_contexts.append(context.id)
+            self._last_automatic_attempt = dt_util.utcnow()
+            try:
                 await self._async_set_target_climate_temp(temperature, context=context)
             except (HomeAssistantError, TypeError, ValueError) as err:
                 _LOGGER.debug("Could not apply predicted temperature: %s", err)
