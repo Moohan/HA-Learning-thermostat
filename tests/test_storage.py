@@ -49,3 +49,13 @@ def test_invalid_header_preserved(tmp_path):
     with pytest.raises(ValueError):
         TrainingStore(str(path), ["a"]).initialise()
     assert path.read_text() == "invalid,header\n1,2\n"
+
+
+def test_malformed_row_during_schema_migration_preserves_file(tmp_path):
+    path = tmp_path / "data.csv"
+    original = "timestamp,target_temperature\n1,20\n2,21,unexpected\n"
+    path.write_text(original)
+    with pytest.raises(ValueError):
+        TrainingStore(str(path), [], metadata_fields=["observation_source"]).initialise()
+    assert path.read_text() == original
+    assert list(tmp_path.iterdir()) == [path]

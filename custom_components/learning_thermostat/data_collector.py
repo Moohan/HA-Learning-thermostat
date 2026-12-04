@@ -40,9 +40,10 @@ class DataCollector:
         self._feature_names = [
             sanitize_entity_id_for_feature(eid) for eid in self._sensor_entity_ids
         ]
-        self._store = TrainingStore(storage_path, self._feature_names)
+        self._store = TrainingStore(storage_path, self._feature_names, metadata_fields=["observation_source"])
         self._unsubscribe = None
         self._data_points_collected = 0
+        self.storage_available = False
         self.learning_enabled = False
         self._explicit_contexts: deque[str] = deque(maxlen=128)
 
@@ -50,7 +51,12 @@ class DataCollector:
         """Set up the data collector and listeners."""
         _LOGGER.info("Setting up Data Collector for %s", self._climate_entity_id)
 
-        await self.hass.async_add_executor_job(self._store.initialise)
+        try:
+            await self.hass.async_add_executor_job(self._store.initialise)
+        except (OSError, ValueError, csv.Error):
+            _LOGGER.exception("Training storage unavailable; learning will retry on the next explicit preference")
+        else:
+            self.storage_available = True
 
         self._unsubscribe = async_track_state_change_event(
             self.hass, [self._climate_entity_id], self._async_handle_initial_learning_state_change
@@ -82,6 +88,7 @@ class DataCollector:
             state = self.hass.states.get(entity_id)
             row[feature] = state.state if state else "unknown"
         row["target_temperature"] = target_temperature
+        row["observation_source"] = "direct"
         return row
 
     @callback
@@ -112,11 +119,15 @@ class DataCollector:
         try:
             await self.hass.async_add_executor_job(self._store.append, data_row)
         except (OSError, ValueError, csv.Error):
+            self.storage_available = False
             _LOGGER.exception("Unable to save thermostat training data")
             return
 
+        recovered = not self.storage_available
+        self.storage_available = True
+
         self._data_points_collected += 1
-        if self._on_data_collected and self._data_points_collected % 10 == 0:
+        if self._on_data_collected and (recovered or self._data_points_collected % 10 == 0):
             self._on_data_collected()
 
     def stop(self) -> None:

@@ -29,13 +29,14 @@ from homeassistant.util import dt as dt_util
 from .storage import read_training_snapshot
 
 _LOGGER = logging.getLogger(__name__)
-MODEL_VERSION = 5
+MODEL_VERSION = 6
 MIN_SAMPLES = 30
 MIN_DAYS = 7
 TRAINING_WINDOW = timedelta(days=180)
 MAX_MODEL_AGE = timedelta(days=90)
 PREFERENCE_HALF_LIFE_DAYS = 45
 MAX_SAMPLES = 2000
+SUSTAINED_WEIGHT = 0.25
 MAX_CATEGORY_COUNT = 16
 MAX_CONTEXT_FEATURES = 8
 MIN_RELEVANCE = 0.05
@@ -64,6 +65,8 @@ class TrainedModel:
     fallback_pipeline: Pipeline | None
     fallback_strategy: str | None
     known_categories: dict[str, frozenset[str]]
+    sustained_sample_count: int
+    include_sustained: bool
 
 
 def _clean_sensor(value: object) -> str | None:
@@ -176,11 +179,13 @@ class MLCore:
         model_path: str,
         *,
         feature_names: Sequence[str],
+        include_sustained: bool = False,
     ) -> None:
         self.hass = hass
         self._data_path = data_path
         self._model_path = Path(model_path)
         self._features = tuple(sorted(set(feature_names)))
+        self._include_sustained = include_sustained
         self._timezone = str(hass.config.time_zone)
         self._temperature_unit = str(hass.config.units.temperature_unit)
         self._error_limit = 1.8 if self._temperature_unit == UnitOfTemperature.FAHRENHEIT else 1.0
@@ -207,6 +212,7 @@ class MLCore:
             "status": "ready" if self.is_trained else "not_ready",
             "strategy": model.strategy,
             "sample_count": model.sample_count,
+            "sustained_sample_count": model.sustained_sample_count,
             "validation_count": model.validation_count,
             "validation_mae": round(model.validation_mae, 3),
             "baseline_mae": round(model.baseline_mae, 3),
@@ -232,6 +238,7 @@ class MLCore:
                 and model.features == self._features
                 and model.timezone == self._timezone
                 and model.temperature_unit == self._temperature_unit
+                and model.include_sustained == self._include_sustained
             ):
                 return model
             _LOGGER.info("Saved model schema has changed; retraining is required")
@@ -264,30 +271,44 @@ class MLCore:
                 target.notna() & np.isfinite(target) & timestamps.notna()
                 & (timestamps >= now - TRAINING_WINDOW) & (timestamps <= now)
             )
-            indices = timestamps.loc[valid].sort_values(kind="stable").index[-MAX_SAMPLES:]
+            sources = data.get("observation_source", pd.Series("", index=data.index))
+            # Blank sources are historical direct observations from earlier versions.
+            direct_indices = timestamps.loc[valid & sources.isin(["", "direct"])].sort_values(kind="stable").index[-MAX_SAMPLES:]
+            sustained_indices = timestamps.loc[valid & sources.eq("sustained")].sort_values(kind="stable").index
+            remaining = MAX_SAMPLES - len(direct_indices)
+            if not self._include_sustained or remaining <= 0:
+                sustained_indices = sustained_indices[:0]
+            else:
+                # Weak observations cannot crowd out explicit examples, even if
+                # an imported file contains more inferred than direct rows.
+                sustained_indices = sustained_indices[-min(remaining, len(direct_indices)):] if len(direct_indices) else sustained_indices[:0]
+            indices = timestamps.loc[direct_indices.union(sustained_indices)].sort_values(kind="stable").index
             data, target, timestamps = data.loc[indices], target.loc[indices], timestamps.loc[indices]
+            direct = pd.Series(data.index.isin(direct_indices), index=data.index)
             days = timestamps.dt.tz_convert(self._timezone).dt.date
-            distinct_days = sorted(days.unique())
-            if len(data) < MIN_SAMPLES or len(distinct_days) < MIN_DAYS:
-                _LOGGER.debug("Need %d observations over %d days; have %d over %d days",
-                              MIN_SAMPLES, MIN_DAYS, len(data), len(distinct_days))
+            distinct_days = sorted(days.loc[direct].unique())
+            if direct.sum() < MIN_SAMPLES or len(distinct_days) < MIN_DAYS:
+                _LOGGER.debug("Need %d direct observations over %d days; have %d over %d days",
+                              MIN_SAMPLES, MIN_DAYS, direct.sum(), len(distinct_days))
                 return None
 
-            # Hold back whole recent days, never random rows from the same day.
+            # Validate only explicit preferences on whole held-out days. Do not
+            # train on any inferred observation on or after the holdout begins.
             validation_days = max(2, math.ceil(len(distinct_days) * 0.25))
-            holdout = days >= distinct_days[-validation_days]
-            training = ~holdout
-            if training.sum() < 20 or holdout.sum() < 5:
+            holdout = direct & (days >= distinct_days[-validation_days])
+            training = days < distinct_days[-validation_days]
+            direct_training = training & direct
+            if direct_training.sum() < 20 or holdout.sum() < 5:
                 return None
 
-            # Infer usable sensor types only from the training portion.
+            # Infer usable sensor types only from explicit training observations.
             numeric: list[str] = []
             categorical: list[str] = []
             for name in self._features:
                 if name not in data:
                     continue
-                values = data.loc[training, name].map(_clean_sensor).dropna()
-                if values.empty or len(values) < training.sum() / 2 or values.nunique() < 2:
+                values = data.loc[direct_training, name].map(_clean_sensor).dropna()
+                if values.empty or len(values) < direct_training.sum() / 2 or values.nunique() < 2:
                     continue
                 if pd.to_numeric(values, errors="coerce").notna().all():
                     numeric.append(name)
@@ -295,12 +316,13 @@ class MLCore:
                     categorical.append(name)
 
             numeric, categorical = select_context_features(
-                data.loc[training], target.loc[training], numeric, categorical,
+                data.loc[direct_training], target.loc[direct_training], numeric, categorical,
             )
             frame = _feature_frame(data, timestamps, numeric, categorical, self._timezone)
             # Recency relative to the fitting period, not to the holdout.
-            train_weights = recency_weights(timestamps.loc[training], timestamps.loc[training].max())
-            final_weights = recency_weights(timestamps, timestamps.max())
+            source_weights = direct.map({True: 1.0, False: SUSTAINED_WEIGHT})
+            train_weights = recency_weights(timestamps.loc[training], timestamps.loc[training].max()) * source_weights.loc[training]
+            final_weights = recency_weights(timestamps, timestamps.max()) * source_weights
             candidates = [
                 ("median", self._pipeline("median", [], [])),
                 ("schedule", self._pipeline("schedule", [], [])),
@@ -338,16 +360,17 @@ class MLCore:
                 fallback_strategy, fallback_pipeline = simple
                 fallback_pipeline.fit(frame, target, regressor__sample_weight=final_weights)
             known_categories = {
-                name: frozenset(data[name].map(_clean_sensor).dropna())
+                name: frozenset(data.loc[direct, name].map(_clean_sensor).dropna())
                 for name in categorical
             } if strategy == "context" else {}
             return TrainedModel(
                 MODEL_VERSION, self._features, self._timezone,
                 tuple(numeric), tuple(categorical), pipeline,
-                self._temperature_unit, strategy, len(data), int(holdout.sum()),
+                self._temperature_unit, strategy, int(direct.sum()), int(holdout.sum()),
                 selected_mae, baseline_mae, selected_mae <= self._error_limit,
-                timestamps.iloc[-1].to_pydatetime(),
+                timestamps.loc[direct].iloc[-1].to_pydatetime(),
                 fallback_pipeline, fallback_strategy, known_categories,
+                int((~direct).sum()), self._include_sustained,
             )
         except FileNotFoundError:
             _LOGGER.debug("No thermostat training data yet")

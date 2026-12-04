@@ -20,4 +20,5 @@ async def async_get_config_entry_diagnostics(
         "model_trained": runtime.ml_core.is_trained,
         "model_quality": runtime.ml_core.quality,
         "learning_enabled": runtime.data_collector.learning_enabled,
+        "training_storage_available": runtime.data_collector.storage_available,
     }
