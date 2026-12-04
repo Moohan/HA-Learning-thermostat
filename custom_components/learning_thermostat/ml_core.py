@@ -360,7 +360,7 @@ class MLCore:
                 fallback_strategy, fallback_pipeline = simple
                 fallback_pipeline.fit(frame, target, regressor__sample_weight=final_weights)
             known_categories = {
-                name: frozenset(data[name].map(_clean_sensor).dropna())
+                name: frozenset(data.loc[direct, name].map(_clean_sensor).dropna())
                 for name in categorical
             } if strategy == "context" else {}
             return TrainedModel(

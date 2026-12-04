@@ -66,3 +66,20 @@ async def test_explicit_preference_is_recorded_once(hass, tmp_path):
     content = await hass.async_add_executor_job(read_training_snapshot, path)
     assert len(content.splitlines()) == 2
     collector.stop()
+
+
+async def test_storage_failure_does_not_prevent_setup_and_recovers(hass, tmp_path):
+    from unittest.mock import patch
+
+    entry = Mock()
+    entry.async_create_background_task.side_effect = lambda hass, coro, name: hass.async_create_task(coro, name)
+    retrain = Mock()
+    collector = DataCollector(hass, "climate.target", [], str(tmp_path / "training.csv"), retrain, entry=entry)
+    with patch.object(collector._store, "initialise", side_effect=OSError("disk full")):
+        await collector.async_setup()
+    assert not collector.storage_available
+    collector.learning_enabled = True
+    await collector.async_collect_data_point(21)
+    assert collector.storage_available
+    retrain.assert_called_once()
+    collector.stop()
