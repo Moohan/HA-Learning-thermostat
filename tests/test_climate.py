@@ -16,6 +16,7 @@ def patched_integration():
         "custom_components.learning_thermostat.MLCore"
     ) as mock_ml_core:
         mock_data_collector.return_value.async_setup = AsyncMock()
+        mock_data_collector.return_value.storage_available = True
         mock_ml_core.return_value.async_initialize = AsyncMock()
         mock_ml_core.return_value.async_train_model = AsyncMock()
         mock_ml_core.return_value.is_trained = False
