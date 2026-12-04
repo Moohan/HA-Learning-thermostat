@@ -3,11 +3,10 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
 
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.helpers.typing import ConfigType
+from homeassistant.const import Platform
 from homeassistant.helpers.device_registry import async_get as async_get_device_registry
 from homeassistant.helpers.entity_registry import async_get as async_get_entity_registry
 
@@ -23,19 +22,11 @@ class LearningThermostatData:
     sensor_entities: list[str]
 
 
-if TYPE_CHECKING:
-    LearningThermostatConfigEntry = ConfigEntry[LearningThermostatData]
-else:
-    LearningThermostatConfigEntry = ConfigEntry
+type LearningThermostatConfigEntry = ConfigEntry[LearningThermostatData]
 
 _LOGGER = logging.getLogger(__name__)
 
-PLATFORMS = ["climate"]
-
-
-async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
-    """Set up the Learning Thermostat component."""
-    return True
+PLATFORMS = [Platform.CLIMATE]
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: LearningThermostatConfigEntry) -> bool:
@@ -74,13 +65,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: LearningThermostatConfig
 
     ml_core = MLCore(hass, data_path, model_path)
     await ml_core.async_initialize()
-    # Trigger initial training in the background
-    hass.async_create_background_task(ml_core.async_train_model(), "ml_training")
 
     @callback
     def _model_retrain_callback():
         """Retrain the model in the background."""
-        hass.async_create_background_task(ml_core.async_train_model(), "ml_retraining")
+        entry.async_create_background_task(
+            hass, ml_core.async_train_model(), "ml_retraining"
+        )
 
     data_collector = DataCollector(
         hass,
@@ -88,8 +79,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: LearningThermostatConfig
         sensor_entities,
         data_path,
         on_data_collected=_model_retrain_callback,
+        entry=entry,
     )
     await data_collector.async_setup()
+    entry.async_on_unload(data_collector.stop)
 
     entry.runtime_data = LearningThermostatData(
         data_collector=data_collector,
@@ -99,6 +92,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: LearningThermostatConfig
 
     # --- Set up the climate platform ---
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    entry.async_create_background_task(hass, ml_core.async_train_model(), "ml_training")
 
     # Add update listener
     entry.async_on_unload(entry.add_update_listener(async_update_listener))
@@ -115,10 +109,4 @@ async def async_unload_entry(hass: HomeAssistant, entry: LearningThermostatConfi
     """Unload a config entry."""
     _LOGGER.info("Unloading Learning Thermostat entry: %s", entry.title)
 
-    # Stop the data collector
-    entry.runtime_data.data_collector.stop()
-
-    # Forward the unload to the platform
-    unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
-
-    return unload_ok
+    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)

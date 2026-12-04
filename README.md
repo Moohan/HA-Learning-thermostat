@@ -2,6 +2,30 @@
 
 This is a custom component for Home Assistant that creates a "smart" learning thermostat. The system observes your manual interactions with a climate entity and learns your preferences to automate thermostat adjustments, optimizing for comfort and efficiency.
 
+## Requirements
+
+- Home Assistant 2026.12.0 or newer (Python 3.14.2+).
+- A supported climate entity and optional Home Assistant sensors.
+
+The machine-learning dependencies now use NumPy 2.x. Previously saved models may
+not be compatible with the updated libraries; keep the training CSV and retrain
+if an old model cannot be loaded.
+
+## Development
+
+Use Python 3.14.2 or newer in a virtual environment:
+
+```sh
+python -m pip install -r requirements_test.txt
+python scripts/install_runtime_requirements.py
+ruff check .
+python -m pytest --cov=custom_components.learning_thermostat --cov-report=term-missing
+```
+
+CI checks the minimum supported Home Assistant version and the latest stable
+release, with a non-blocking prerelease check. It also runs HACS and hassfest
+validation.
+
 ## Installation
 
 ### HACS

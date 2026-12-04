@@ -3,6 +3,7 @@ import logging
 import os
 import csv
 
+from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.util import dt as dt_util
 from homeassistant.helpers.event import async_track_state_change_event
@@ -23,9 +24,12 @@ class DataCollector:
         sensor_entity_ids: list[str],
         storage_path: str,
         on_data_collected=None,
+        *,
+        entry: ConfigEntry,
     ):
         """Initialize the data collector."""
         self.hass = hass
+        self._entry = entry
         self._climate_entity_id = climate_entity_id
         self._sensor_entity_ids = sensor_entity_ids
         self._storage_path = storage_path
@@ -82,8 +86,8 @@ class DataCollector:
                 self._climate_entity_id,
                 new_temp,
             )
-            self.hass.async_create_background_task(
-                self.async_collect_data_point(new_temp), "collect_data_point"
+            self._entry.async_create_background_task(
+                self.hass, self.async_collect_data_point(new_temp), "collect_data_point"
             )
 
     async def async_collect_data_point(self, target_temperature):
@@ -118,3 +122,4 @@ class DataCollector:
         """Stop the data collector."""
         if self._unsubscribe:
             self._unsubscribe()
+            self._unsubscribe = None

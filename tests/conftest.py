@@ -1,14 +1,14 @@
 """Fixtures for the Learning Thermostat integration tests."""
 import pytest
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.learning_thermostat.const import DOMAIN
 
 
-@pytest.fixture(autouse=True)
-def auto_enable_custom_integrations(enable_custom_integrations):
-    """Enable custom integrations."""
-    yield
+@pytest.fixture
+def hass_config_dir(hass_tmp_config_dir):
+    """Use an isolated writable Home Assistant configuration directory."""
+    return hass_tmp_config_dir
 
 
 @pytest.fixture

@@ -8,7 +8,7 @@ from homeassistant.components.climate import (
     ATTR_CURRENT_TEMPERATURE,
     HVACMode,
 )
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.learning_thermostat.climate import (
     PRESET_CONTROLLING,
@@ -78,27 +78,12 @@ async def test_manual_change_on_target_triggers_override(
         blocking=True,
     )
 
-    old_state = hass.states.get("climate.test_climate")
-    new_state_attrs = {ATTR_TEMPERATURE: 22.0}
+    # Simulate a genuine user-originated state change.
     hass.states.async_set(
         "climate.test_climate",
         HVACMode.HEAT,
-        new_state_attrs,
-    )
-    new_state = hass.states.get("climate.test_climate")
-
-    # Simulate a manual change by a user (context.user_id is set)
-    context = Context(user_id="test_user")
-
-    # Fire event directly since mock_state_change_event is limited
-    hass.bus.async_fire(
-        "state_changed",
-        {
-            "entity_id": "climate.test_climate",
-            "old_state": old_state,
-            "new_state": new_state,
-        },
-        context=context,
+        {ATTR_TEMPERATURE: 22.0},
+        context=Context(user_id="test_user"),
     )
     await hass.async_block_till_done()
 

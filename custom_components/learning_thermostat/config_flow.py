@@ -7,7 +7,7 @@ from homeassistant import config_entries
 from homeassistant.core import callback
 from homeassistant.helpers import selector
 from homeassistant.const import CONF_NAME
-from homeassistant.data_entry_flow import FlowResult
+from homeassistant.config_entries import ConfigFlowResult
 
 from .const import DOMAIN
 
@@ -101,7 +101,7 @@ class LearningThermostatConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         """Initialize the config flow."""
         self.data: dict[str, Any] = {}
 
-    async def async_step_user(self, user_input: dict[str, Any] | None = None) -> FlowResult:
+    async def async_step_user(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Handle the initial step."""
         if user_input is not None:
             self.data.update(user_input)
@@ -120,7 +120,7 @@ class LearningThermostatConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             data_schema=get_basic_schema(),
         )
 
-    async def async_step_advanced(self, user_input: dict[str, Any] | None = None) -> FlowResult:
+    async def async_step_advanced(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Handle the advanced options step."""
         if user_input is not None:
             self.data.update(user_input)
@@ -131,7 +131,7 @@ class LearningThermostatConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             data_schema=get_advanced_schema(self.data),
         )
 
-    def _create_entry(self) -> FlowResult:
+    def _create_entry(self) -> ConfigFlowResult:
         """Create the config entry."""
         # Remove the internal 'advanced_options' flag
         self.data.pop("advanced_options", None)
@@ -150,17 +150,13 @@ class LearningThermostatConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     @callback
     def async_get_options_flow(config_entry: config_entries.ConfigEntry) -> config_entries.OptionsFlow:
         """Get the options flow for this handler."""
-        return LearningThermostatOptionsFlowHandler(config_entry)
+        return LearningThermostatOptionsFlowHandler()
 
 
 class LearningThermostatOptionsFlowHandler(config_entries.OptionsFlow):
     """Handle options flow for Learning Thermostat."""
 
-    def __init__(self, config_entry: config_entries.ConfigEntry) -> None:
-        """Initialize options flow."""
-        self.config_entry = config_entry
-
-    async def async_step_init(self, user_input: dict[str, Any] | None = None) -> FlowResult:
+    async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Manage the options."""
         if user_input is not None:
             # Update the config entry title if CONF_NAME has changed

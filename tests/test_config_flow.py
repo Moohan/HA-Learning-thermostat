@@ -3,7 +3,7 @@ from voluptuous import Undefined
 from homeassistant import config_entries, data_entry_flow
 from homeassistant.core import HomeAssistant
 from custom_components.learning_thermostat.const import DOMAIN
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant.common import MockConfigEntry
 
 async def test_config_flow_full_path(hass: HomeAssistant) -> None:
     """Test the full config flow path including advanced options."""

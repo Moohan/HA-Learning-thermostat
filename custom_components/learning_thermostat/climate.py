@@ -37,6 +37,7 @@ PRESET_LEARNING_CONTROLLING = "Learning & Controlling"
 PRESETS = [PRESET_CONTROLLING, PRESET_LEARNING_CONTROLLING]
 
 SCAN_INTERVAL = timedelta(minutes=5)
+PARALLEL_UPDATES = 1
 
 
 async def async_setup_entry(
@@ -66,6 +67,7 @@ class LearningThermostat(ClimateEntity, RestoreEntity):
     """Representation of a Learning Thermostat."""
 
     _attr_has_entity_name = True
+    _attr_should_poll = False
     _attr_name = None
 
     def __init__(
@@ -117,7 +119,6 @@ class LearningThermostat(ClimateEntity, RestoreEntity):
         self._is_override_active = False
         self._override_end_time = None
         self._prediction_task = None
-        self._state_listener = None
 
     async def async_added_to_hass(self) -> None:
         """Run when entity about to be added."""
@@ -151,10 +152,12 @@ class LearningThermostat(ClimateEntity, RestoreEntity):
             self._attr_preset_mode == PRESET_LEARNING_CONTROLLING
         )
 
-        self._state_listener = async_track_state_change_event(
-            self.hass,
-            [self._target_climate_entity],
-            self._async_target_climate_state_listener,
+        self.async_on_remove(
+            async_track_state_change_event(
+                self.hass,
+                [self._target_climate_entity],
+                self._async_target_climate_state_listener,
+            )
         )
 
         target_state = self.hass.states.get(self._target_climate_entity)
@@ -167,8 +170,8 @@ class LearningThermostat(ClimateEntity, RestoreEntity):
         """Run when entity will be removed."""
         if self._prediction_task:
             self._prediction_task()
-        if self._state_listener:
-            self._state_listener()
+            self._prediction_task = None
+        await super().async_will_remove_from_hass()
 
     @callback
     def _update_target_state(self, state):

@@ -19,6 +19,9 @@
           "override_duration": "Manual override duration (minutes)"
         }
       }
+    },
+    "abort": {
+      "already_configured": "This thermostat is already configured."
     }
   },
   "options": {
