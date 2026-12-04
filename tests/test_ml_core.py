@@ -144,3 +144,54 @@ async def test_missing_context_uses_only_validated_fallback(hass, tmp_path, diff
     for values in ({}, {"presence": "unavailable"}, {"presence": "unexpected"}):
         result = await model.async_predict_temperature(values)
         assert (result is not None) is fallback_expected
+
+
+def test_feature_screening_excludes_uninformative_and_limits_features():
+    import pandas as pd
+
+    from custom_components.learning_thermostat.ml_core import select_context_features, MAX_CONTEXT_FEATURES
+
+    target = pd.Series([20, 20, 21, 21] * 10)
+    frame = pd.DataFrame({
+        "presence": ["off", "off", "on", "on"] * 10,
+        "noise": [1, 2, 1, 2] * 10,
+        "constant": [1] * 40,
+        "rare": ["a"] * 39 + ["b"],
+    })
+    numeric, categorical = select_context_features(
+        frame, target, ["noise", "constant"], ["presence", "rare"]
+    )
+    assert numeric == []
+    assert categorical == ["presence"]
+
+    for i in range(MAX_CONTEXT_FEATURES + 3):
+        frame[f"feature_{i:02}"] = target
+    for i in range(MAX_CONTEXT_FEATURES + 3):
+        frame[f"category_{i:02}"] = frame["presence"]
+    numeric, categorical = select_context_features(
+        frame, target, [c for c in frame if c.startswith("feature_")],
+        [c for c in frame if c.startswith("category_")],
+    )
+    assert len(numeric) + len(categorical) == MAX_CONTEXT_FEATURES
+
+
+def test_feature_screening_is_safe_for_constant_targets():
+    import pandas as pd
+
+    from custom_components.learning_thermostat.ml_core import select_context_features
+
+    frame = pd.DataFrame({"numeric": range(8), "category": ["a", "b"] * 4})
+    assert select_context_features(frame, pd.Series([20] * 8), ["numeric"], ["category"]) == ([], [])
+
+
+def test_screening_detects_nonlinear_and_supported_categories():
+    import pandas as pd
+    from custom_components.learning_thermostat.ml_core import select_context_features
+
+    x = pd.Series([-2, -1, 0, 1, 2] * 10)
+    target = 18 + x ** 2
+    frame = pd.DataFrame({"nonlinear": x, "category": x.astype(str)})
+    frame.loc[0, "category"] = "singleton"
+    numeric, categorical = select_context_features(frame, target, ["nonlinear"], ["category"])
+    assert numeric == ["nonlinear"]
+    assert categorical == ["category"]

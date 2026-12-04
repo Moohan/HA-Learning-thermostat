@@ -29,13 +29,15 @@ from homeassistant.util import dt as dt_util
 from .storage import read_training_snapshot
 
 _LOGGER = logging.getLogger(__name__)
-MODEL_VERSION = 3
+MODEL_VERSION = 4
 MIN_SAMPLES = 30
 MIN_DAYS = 7
 TRAINING_WINDOW = timedelta(days=180)
 MAX_MODEL_AGE = timedelta(days=90)
 MAX_SAMPLES = 2000
 MAX_CATEGORY_COUNT = 16
+MAX_CONTEXT_FEATURES = 8
+MIN_RELEVANCE = 0.05
 TIME_FEATURES = ("time_sin", "time_cos", "day_of_week")
 MISSING_VALUES = {"", "unknown", "unavailable", "nan", "none"}
 
@@ -95,6 +97,68 @@ def _feature_frame(
     return frame
 
 
+def _adjusted_category_score(values: pd.Series, target: pd.Series) -> float:
+    """Estimate association after removing singleton groups and penalising complexity."""
+    counts = values.value_counts()
+    valid = values.isin(counts[counts >= 2].index)
+    observed = target.loc[valid]
+    n = len(observed)
+    if n < 5:
+        return 0.0
+    grouped = observed.groupby(values.loc[valid], observed=True)
+    sizes = grouped.size()
+    k = len(sizes)
+    if k < 2 or n <= k:
+        return 0.0
+    total = float(((observed - observed.mean()) ** 2).sum())
+    if total <= 0:
+        return 0.0
+    between = float((sizes * (grouped.mean() - observed.mean()) ** 2).sum())
+    # Adjust explained variance for the number of fitted category means.
+    adjusted = 1 - (1 - between / total) * (n - 1) / (n - k)
+    return math.sqrt(max(0.0, min(1.0, adjusted))) * math.sqrt(n / len(target))
+
+
+def select_context_features(
+    data: pd.DataFrame,
+    target: pd.Series,
+    numeric: Sequence[str],
+    categorical: Sequence[str],
+) -> tuple[list[str], list[str]]:
+    """Screen for monotonic and nonlinear associations on training data only."""
+    scores: list[tuple[float, str, bool]] = []
+    for name in numeric:
+        values = pd.to_numeric(data[name].map(_clean_sensor), errors="coerce")
+        values = values.replace([np.inf, -np.inf], np.nan)
+        valid = values.notna()
+        if valid.sum() < 5 or values.loc[valid].nunique() < 2:
+            continue
+        if target.loc[valid].nunique() < 2:
+            continue
+        rank_score = abs(float(values.loc[valid].rank().corr(target.loc[valid].rank())))
+        # Quantile bins can detect useful U-shaped or threshold relationships.
+        if values.nunique() <= 5:
+            bins = values
+        else:
+            bins = pd.qcut(values, q=min(5, max(2, int(valid.sum()) // 5)), duplicates="drop")
+        nonlinear_score = _adjusted_category_score(bins, target)
+        score = max(rank_score * math.sqrt(valid.sum() / len(target)), nonlinear_score)
+        if math.isfinite(score) and score >= MIN_RELEVANCE:
+            scores.append((score, name, True))
+    for name in categorical:
+        # Sensor outages are not evidence of household preferences. Exclude
+        # missing states from screening rather than rewarding unreliable sensors.
+        values = data[name].map(_clean_sensor)
+        score = _adjusted_category_score(values, target)
+        if score >= MIN_RELEVANCE:
+            scores.append((score, name, False))
+    selected = sorted(scores, key=lambda item: (-item[0], item[1]))[:MAX_CONTEXT_FEATURES]
+    return (
+        sorted(name for _, name, is_numeric in selected if is_numeric),
+        sorted(name for _, name, is_numeric in selected if not is_numeric),
+    )
+
+
 class MLCore:
     """Own a model snapshot; run CPU and file work outside the event loop."""
 
@@ -131,7 +195,7 @@ class MLCore:
         """Summarise model evaluation without exposing household data."""
         model = self._model
         if model is None:
-            return {"status": "collecting_data"}
+            return {"status": "collecting_data", "selected_context_feature_count": 0, "screened_context_feature_count": 0}
         return {
             "status": "ready" if self.is_trained else "not_ready",
             "strategy": model.strategy,
@@ -142,6 +206,8 @@ class MLCore:
             "temperature_unit": model.temperature_unit,
             "approved": model.approved,
             "fallback_strategy": model.fallback_strategy,
+            "selected_context_feature_count": len(model.numeric) + len(model.categorical) if model.strategy == "context" else 0,
+            "screened_context_feature_count": len(model.numeric) + len(model.categorical),
         }
 
     async def async_initialize(self) -> None:
@@ -221,6 +287,9 @@ class MLCore:
                 elif values.nunique() <= MAX_CATEGORY_COUNT:
                     categorical.append(name)
 
+            numeric, categorical = select_context_features(
+                data.loc[training], target.loc[training], numeric, categorical,
+            )
             frame = _feature_frame(data, timestamps, numeric, categorical, self._timezone)
             candidates = [
                 ("median", self._pipeline("median", [], [])),
