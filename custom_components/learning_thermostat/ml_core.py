@@ -432,7 +432,7 @@ class MLCore:
 
     @staticmethod
     def _context_available(model: TrainedModel, sensor_data: Mapping[str, str]) -> bool:
-        """Require adequate coverage of known context before trusting a model."""
+        """Require every selected sensor to have a usable, known value."""
         usable = 0
         for name in model.numeric:
             value = _clean_sensor(sensor_data.get(name))
@@ -446,4 +446,4 @@ class MLCore:
             if value in model.known_categories.get(name, frozenset()):
                 usable += 1
         total = len(model.numeric) + len(model.categorical)
-        return total > 0 and usable >= math.ceil(total * 0.75)
+        return total > 0 and usable == total

@@ -71,8 +71,8 @@ energy savings. Models are trained on up to 2,000 observations from the last
 Training observations are weighted by recency with a 45-day half-life; validation
 errors remain unweighted and are calculated only on the held-out days. This
 favours changing preferences without assuming that old preferences are invalid.
-If fewer than 75% of a selected context model's sensor features are currently
-usable (including previously unseen categorical states), the integration falls
+If any selected context model sensor feature is missing, unusable or has a
+previously unseen categorical state, the integration falls
 back to an independently validated time-based or constant model. If that simpler
 model did not meet the error threshold, automatic prediction abstains entirely.
 Context models screen sensor features for predictive association using training
@@ -92,6 +92,20 @@ observations cannot satisfy sample-count or day-count requirements, influence
 sensor screening, appear in validation, or keep an otherwise stale model alive.
 They carry one quarter of the weight of a direct observation, and never crowd
 direct observations out of the training budget.
+
+### Optional sustained preferences
+
+Choose an occupancy binary sensor in advanced settings to opt in. It must mean
+that the relevant room is occupied when on. In Learning-only mode, after an
+explicit preference has been saved, the helper can record one additional weak
+observation if the same active setpoint is held for an hour, occupancy remains
+confirmed throughout, and the thermostat reports a current temperature within
+0.5 °C (0.9 °F) of the setpoint at the end. Any setpoint or HVAC mode change,
+loss of occupancy, or switch out of Learning cancels the observation. This is
+not direct evidence of comfort; it is a low-weight continuation of an explicit
+preference. There is no passive inference from model-generated setpoints or
+unoccupied periods. Clearing the occupancy selector disables collection and
+excludes previously inferred observations from subsequent models.
 
 ## Development
 

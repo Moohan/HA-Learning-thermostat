@@ -45,6 +45,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: LearningThermostatConfig
     device_registry = async_get_device_registry(hass)
     
     sensor_entities = set(config.get("include_entities", []))
+    comfort_occupancy_entity = config.get("comfort_occupancy_entity")
+    if comfort_occupancy_entity:
+        sensor_entities.add(comfort_occupancy_entity)
     area_ids = config.get("areas", [])
 
     for area_id in area_ids:
@@ -70,6 +73,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: LearningThermostatConfig
     ml_core = MLCore(
         hass, data_path, model_path,
         feature_names=[sanitize_entity_id_for_feature(eid) for eid in sensor_entities],
+        include_sustained=bool(comfort_occupancy_entity),
     )
 
     @callback
@@ -86,6 +90,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: LearningThermostatConfig
         data_path,
         on_data_collected=_model_retrain_callback,
         entry=entry,
+        comfort_occupancy_entity=comfort_occupancy_entity,
     )
     await data_collector.async_setup()
     entry.async_on_unload(data_collector.stop)

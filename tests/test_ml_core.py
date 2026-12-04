@@ -307,3 +307,15 @@ async def test_weak_only_category_is_not_known(hass, tmp_path):
     assert model.quality["strategy"] == "context"
     assert model._model.known_categories["presence"] == frozenset({"on", "off"})
     assert await model.async_predict_temperature({"presence": "weak_only"}) is None
+
+
+def test_context_requires_every_selected_sensor():
+    from types import SimpleNamespace
+
+    model = SimpleNamespace(numeric=("a", "b", "c"), categorical=("occupancy",),
+                            known_categories={"occupancy": frozenset({"on", "off"})})
+    values = {"a": "1", "b": "2", "c": "3", "occupancy": "on"}
+    assert MLCore._context_available(model, values)
+    for name in values:
+        assert not MLCore._context_available(model, {**values, name: "unavailable"})
+    assert not MLCore._context_available(model, {**values, "occupancy": "unexpected"})
