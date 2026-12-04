@@ -75,9 +75,10 @@ model did not meet the error threshold, automatic prediction abstains entirely.
 Context models screen sensor features for predictive association using training
 data only, exclude rare categories and cap the model at eight sensor features.
 The selected contextual model must still beat simpler models on held-out days.
-This screening is not a causal interpretation and may miss interaction-only
-features. Diagnostics report the evaluation outcome, sample counts, error,
-fallback and the number of selected context features.
+Screening tests rank correlation and binned nonlinear associations, penalises
+sparse categories, and deliberately excludes missing readings from relevance
+scores. It is not causal and may miss interaction-only features. Diagnostics
+report both the screened feature count and the number used by the selected model.
 
 ## Development
 
