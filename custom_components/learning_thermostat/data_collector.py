@@ -47,6 +47,7 @@ class DataCollector:
         self._store = TrainingStore(storage_path, self._feature_names, metadata_fields=["observation_source"])
         self._unsubscribe = None
         self._data_points_collected = 0
+        self.storage_available = False
         self._learning_enabled = False
         self._sustained_learning_enabled = False
         self._comfort_occupancy_entity = comfort_occupancy_entity
@@ -82,7 +83,12 @@ class DataCollector:
         """Set up the data collector and listeners."""
         _LOGGER.info("Setting up Data Collector for %s", self._climate_entity_id)
 
-        await self.hass.async_add_executor_job(self._store.initialise)
+        try:
+            await self.hass.async_add_executor_job(self._store.initialise)
+        except (OSError, ValueError, csv.Error):
+            _LOGGER.exception("Training storage unavailable; learning will retry on the next explicit preference")
+        else:
+            self.storage_available = True
 
         self._unsubscribe = async_track_state_change_event(
             self.hass, [self._climate_entity_id], self._async_handle_initial_learning_state_change
@@ -159,14 +165,18 @@ class DataCollector:
         try:
             await self.hass.async_add_executor_job(self._store.append, data_row)
         except (OSError, ValueError, csv.Error):
+            self.storage_available = False
             _LOGGER.exception("Unable to save thermostat training data")
             return
+
+        recovered = not self.storage_available
+        self.storage_available = True
 
         if sustained_revision is not None and sustained_revision == self._sustained_revision:
             self._start_sustained(float(data_row["target_temperature"]))
 
         self._data_points_collected += 1
-        if self._on_data_collected and self._data_points_collected % 10 == 0:
+        if self._on_data_collected and (recovered or self._data_points_collected % 10 == 0):
             self._on_data_collected()
 
     @callback

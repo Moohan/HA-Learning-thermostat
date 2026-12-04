@@ -285,3 +285,25 @@ async def test_sustained_evidence_is_weak_and_never_validation(hass, tmp_path):
     assert not disabled.is_trained
     assert await disabled.async_train_model()
     assert disabled.quality["sustained_sample_count"] == 0
+
+
+async def test_weak_only_category_is_not_known(hass, tmp_path):
+    path = str(tmp_path / "training.csv")
+    store = TrainingStore(path, ["presence"], metadata_fields=["observation_source"])
+    start = dt_util.utcnow() - timedelta(days=30)
+
+    def write():
+        for i in range(80):
+            when = start + timedelta(hours=6*i)
+            present = (i // 4 + i % 4) % 2
+            store.append({"timestamp": when.isoformat(), "presence": "on" if present else "off",
+                          "target_temperature": 18 + 4 * present, "observation_source": "direct"})
+            store.append({"timestamp": (when + timedelta(hours=1)).isoformat(),
+                          "presence": "weak_only", "target_temperature": 20, "observation_source": "sustained"})
+
+    await hass.async_add_executor_job(write)
+    model = MLCore(hass, path, str(tmp_path / "model.joblib"), feature_names=["presence"], include_sustained=True)
+    assert await model.async_train_model()
+    assert model.quality["strategy"] == "context"
+    assert model._model.known_categories["presence"] == frozenset({"on", "off"})
+    assert await model.async_predict_temperature({"presence": "weak_only"}) is None

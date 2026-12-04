@@ -75,7 +75,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: LearningThermostatConfig
         feature_names=[sanitize_entity_id_for_feature(eid) for eid in sensor_entities],
         include_sustained=bool(comfort_occupancy_entity),
     )
-    await ml_core.async_initialize()
 
     @callback
     def _model_retrain_callback():
@@ -95,6 +94,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: LearningThermostatConfig
     )
     await data_collector.async_setup()
     entry.async_on_unload(data_collector.stop)
+    if data_collector.storage_available:
+        await ml_core.async_initialize()
 
     entry.runtime_data = LearningThermostatData(
         data_collector=data_collector,
@@ -104,7 +105,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: LearningThermostatConfig
 
     # --- Set up the climate platform ---
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-    entry.async_create_background_task(hass, ml_core.async_train_model(), "ml_training")
+    if data_collector.storage_available:
+        entry.async_create_background_task(hass, ml_core.async_train_model(), "ml_training")
 
     # Add update listener
     entry.async_on_unload(entry.add_update_listener(async_update_listener))

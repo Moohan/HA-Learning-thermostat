@@ -238,10 +238,10 @@ async def test_options_cannot_retarget(hass, mock_config_entry):
 
 
 async def test_optional_comfort_sensor_can_be_removed(hass, mock_config_entry):
+    mock_config_entry.add_to_hass(hass)
     hass.config_entries.async_update_entry(
         mock_config_entry, data={**mock_config_entry.data, "comfort_occupancy_entity": "binary_sensor.room"},
     )
-    mock_config_entry.add_to_hass(hass)
     result = await hass.config_entries.options.async_init(mock_config_entry.entry_id)
     result = await hass.config_entries.options.async_configure(
         result["flow_id"], {"target_climate_entity": "climate.test_climate", "override_duration": 60}

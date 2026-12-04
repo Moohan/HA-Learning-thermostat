@@ -1,6 +1,6 @@
 """Thread-safe CSV training data, with schema-preserving migrations."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 import csv
 import os
 from pathlib import Path
@@ -39,13 +39,18 @@ class TrainingStore:
             fields = list(dict.fromkeys([*old, *self.fields]))
             if fields == old:
                 return fields
-            rows = list(reader)
-            if any(None in row or None in row.values() for row in rows):
-                raise ValueError("Malformed training CSV; original file retained")
-        self._replace(fields, rows)
+        self._replace(fields, self._iter_valid_rows())
         return fields
 
-    def _replace(self, fields: list[str], rows: Sequence[Mapping[str, str]]) -> None:
+    def _iter_valid_rows(self) -> Iterator[Mapping[str, str]]:
+        """Stream existing rows without loading the entire history into memory."""
+        with self.path.open(encoding="utf-8", newline="") as file:
+            for row in csv.DictReader(file):
+                if None in row or None in row.values():
+                    raise ValueError("Malformed training CSV; original file retained")
+                yield row
+
+    def _replace(self, fields: list[str], rows: Iterable[Mapping[str, str]]) -> None:
         """Replace the file atomically, retaining the original if writing fails."""
         temp_path: Path | None = None
         try:
