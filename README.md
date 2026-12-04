@@ -83,6 +83,16 @@ sparse categories, and deliberately excludes missing readings from relevance
 scores. It is not causal and may miss interaction-only features. Diagnostics
 report both the screened feature count and the number used by the selected model.
 
+### Observation provenance
+
+Explicit preferences are recorded as direct observations. Historical rows without
+a source marker remain direct observations. The model supports lower-weight
+sustained observations, but their collection is not enabled by default. Weak
+observations cannot satisfy sample-count or day-count requirements, influence
+sensor screening, appear in validation, or keep an otherwise stale model alive.
+They carry one quarter of the weight of a direct observation, and never crowd
+direct observations out of the training budget.
+
 ## Development
 
 Use Python 3.14.2 or newer in a virtual environment:

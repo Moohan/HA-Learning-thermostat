@@ -15,9 +15,9 @@ _STORAGE_LOCK = RLock()
 class TrainingStore:
     """Maintain a CSV whose header matches every row."""
 
-    def __init__(self, path: str, features: Sequence[str]) -> None:
+    def __init__(self, path: str, features: Sequence[str], *, metadata_fields: Sequence[str] = ()) -> None:
         self.path = Path(path)
-        self.fields = ["timestamp", *dict.fromkeys(features), "target_temperature"]
+        self.fields = list(dict.fromkeys(["timestamp", *features, "target_temperature", *metadata_fields]))
 
     def initialise(self) -> None:
         """Create or extend the schema without discarding historical columns."""

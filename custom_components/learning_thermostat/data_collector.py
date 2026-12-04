@@ -40,7 +40,7 @@ class DataCollector:
         self._feature_names = [
             sanitize_entity_id_for_feature(eid) for eid in self._sensor_entity_ids
         ]
-        self._store = TrainingStore(storage_path, self._feature_names)
+        self._store = TrainingStore(storage_path, self._feature_names, metadata_fields=["observation_source"])
         self._unsubscribe = None
         self._data_points_collected = 0
         self.learning_enabled = False
@@ -82,6 +82,7 @@ class DataCollector:
             state = self.hass.states.get(entity_id)
             row[feature] = state.state if state else "unknown"
         row["target_temperature"] = target_temperature
+        row["observation_source"] = "direct"
         return row
 
     @callback

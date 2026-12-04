@@ -237,3 +237,51 @@ def test_median_estimator_honours_sample_weights():
     model = MLCore._pipeline("median", [], [])
     model.fit(frame, [18, 20, 22], regressor__sample_weight=[1, 1, 8])
     assert model.predict(frame)[0] == pytest.approx(22)
+
+
+async def test_inferred_observations_cannot_unlock_control(hass, tmp_path):
+    path = str(tmp_path / "training.csv")
+    store = TrainingStore(path, [], metadata_fields=["observation_source"])
+    start = dt_util.utcnow() - timedelta(days=30)
+
+    def write():
+        for i in range(80):
+            store.append({
+                "timestamp": (start + timedelta(hours=6*i)).isoformat(),
+                "target_temperature": 20,
+                "observation_source": "direct" if i < 10 else "sustained",
+            })
+
+    await hass.async_add_executor_job(write)
+    model = MLCore(hass, path, str(tmp_path / "model.joblib"), feature_names=[], include_sustained=True)
+    assert not await model.async_train_model()
+    assert not model.is_trained
+
+
+async def test_sustained_evidence_is_weak_and_never_validation(hass, tmp_path):
+    path = str(tmp_path / "training.csv")
+    store = TrainingStore(path, [], metadata_fields=["observation_source"])
+    start = dt_util.utcnow() - timedelta(days=30)
+
+    def write():
+        for i in range(80):
+            when = start + timedelta(hours=6*i)
+            store.append({"timestamp": when.isoformat(), "target_temperature": 20})
+            store.append({
+                "timestamp": (when + timedelta(hours=1)).isoformat(),
+                "target_temperature": 24, "observation_source": "sustained",
+            })
+
+    await hass.async_add_executor_job(write)
+    model = MLCore(hass, path, str(tmp_path / "model.joblib"), feature_names=[], include_sustained=True)
+    assert await model.async_train_model()
+    assert model.quality["sample_count"] == 80
+    assert model.quality["sustained_sample_count"] == 80
+    assert model.quality["validation_mae"] == 0
+    assert await model.async_predict_temperature({}) == pytest.approx(20)
+
+    disabled = MLCore(hass, path, str(tmp_path / "model.joblib"), feature_names=[])
+    await disabled.async_initialize()
+    assert not disabled.is_trained
+    assert await disabled.async_train_model()
+    assert disabled.quality["sustained_sample_count"] == 0
