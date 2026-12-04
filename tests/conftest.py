@@ -12,8 +12,9 @@ def hass_config_dir(hass_tmp_config_dir):
 
 
 @pytest.fixture
-def mock_config_entry() -> MockConfigEntry:
+def mock_config_entry(hass) -> MockConfigEntry:
     """Return the default mocked config entry."""
+    hass.states.async_set("climate.test_climate", "heat", {"temperature": 20.0})
     return MockConfigEntry(
         domain=DOMAIN,
         data={

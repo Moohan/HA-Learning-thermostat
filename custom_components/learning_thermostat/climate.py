@@ -68,6 +68,7 @@ class LearningThermostat(ClimateEntity, RestoreEntity):
 
     _attr_has_entity_name = True
     _attr_should_poll = False
+    _attr_available = False
     _attr_name = None
 
     def __init__(
@@ -176,14 +177,19 @@ class LearningThermostat(ClimateEntity, RestoreEntity):
     @callback
     def _update_target_state(self, state):
         """Update internal state from the target climate entity."""
-        if state and state.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+        self._attr_available = bool(
+            state and state.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN)
+        )
+        if self._attr_available:
             self._attr_current_temperature = state.attributes.get("current_temperature")
             self._attr_min_temp = state.attributes.get("min_temp", self._attr_min_temp)
             self._attr_max_temp = state.attributes.get("max_temp", self._attr_max_temp)
             self._attr_target_temperature_step = state.attributes.get(
                 "target_temp_step", self._attr_target_temperature_step
             )
-            self.async_write_ha_state()
+        else:
+            self._attr_current_temperature = None
+        self.async_write_ha_state()
 
     @callback
     def _async_target_climate_state_listener(self, event):
@@ -194,6 +200,7 @@ class LearningThermostat(ClimateEntity, RestoreEntity):
         if (
             new_state
             and old_state
+            and new_state.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN)
             and event.context.user_id is not None
             and new_state.attributes.get(ATTR_TEMPERATURE) is not None
             and new_state.attributes.get(ATTR_TEMPERATURE)
@@ -291,7 +298,11 @@ class LearningThermostat(ClimateEntity, RestoreEntity):
 
     async def _async_prediction_loop(self, now=None):
         """The main loop that gets predictions and sets the temperature."""
-        if self._attr_hvac_mode != HVACMode.AUTO or not self._ml_core.is_trained:
+        if (
+            self._attr_hvac_mode != HVACMode.AUTO
+            or not self._ml_core.is_trained
+            or not self.available
+        ):
             return
 
         if self._is_override_active:

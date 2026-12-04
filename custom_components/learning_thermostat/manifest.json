@@ -1,22 +1,22 @@
 {
   "domain": "learning_thermostat",
   "name": "Learning Thermostat",
-  "version": "0.1.0",
-  "documentation": "https://github.com/Moohan/HA-Learning-thermostat",
-  "issue_tracker": "https://github.com/Moohan/HA-Learning-thermostat/issues",
   "codeowners": [
     "@Moohan"
   ],
+  "config_flow": true,
+  "dependencies": [
+    "climate"
+  ],
+  "documentation": "https://github.com/Moohan/HA-Learning-thermostat",
+  "integration_type": "helper",
+  "iot_class": "calculated",
+  "issue_tracker": "https://github.com/Moohan/HA-Learning-thermostat/issues",
   "requirements": [
     "joblib>=1.5.2,<2.0.0",
     "numpy>=2.3.2,<3.0.0",
     "pandas>=2.3.3,<3.0.0",
     "scikit-learn>=1.8.0,<2.0.0"
   ],
-  "iot_class": "calculated",
-  "config_flow": true,
-  "integration_type": "helper",
-  "dependencies": [
-    "climate"
-  ]
+  "version": "0.1.0"
 }
