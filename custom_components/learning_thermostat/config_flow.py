@@ -179,7 +179,10 @@ class LearningThermostatOptionsFlowHandler(config_entries.OptionsFlow):
                     errors={"target_climate_entity": "target_changed"},
                 )
             # An omitted optional occupancy selector disables weak learning.
-            if get_entry_config(self.config_entry).get("comfort_occupancy_entity"):
+            if (
+                "comfort_occupancy_entity" in self.config_entry.data
+                or "comfort_occupancy_entity" in self.config_entry.options
+            ):
                 user_input.setdefault("comfort_occupancy_entity", None)
             # Update the config entry title if CONF_NAME has changed
             if CONF_NAME in user_input:

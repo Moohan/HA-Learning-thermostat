@@ -71,8 +71,8 @@ energy savings. Models are trained on up to 2,000 observations from the last
 Training observations are weighted by recency with a 45-day half-life; validation
 errors remain unweighted and are calculated only on the held-out days. This
 favours changing preferences without assuming that old preferences are invalid.
-If fewer than 75% of a selected context model's sensor features are currently
-usable (including previously unseen categorical states), the integration falls
+If any selected context model sensor feature is missing, unusable or has a
+previously unseen categorical state, the integration falls
 back to an independently validated time-based or constant model. If that simpler
 model did not meet the error threshold, automatic prediction abstains entirely.
 Context models screen sensor features for predictive association using training

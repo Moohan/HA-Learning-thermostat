@@ -248,3 +248,9 @@ async def test_optional_comfort_sensor_can_be_removed(hass, mock_config_entry):
     )
     assert result["type"] == data_entry_flow.FlowResultType.CREATE_ENTRY
     assert result["data"]["comfort_occupancy_entity"] is None
+    result = await hass.config_entries.options.async_init(mock_config_entry.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {"target_climate_entity": "climate.test_climate", "override_duration": 60}
+    )
+    assert result["type"] == data_entry_flow.FlowResultType.CREATE_ENTRY
+    assert result["data"]["comfort_occupancy_entity"] is None

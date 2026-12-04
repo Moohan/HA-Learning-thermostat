@@ -5,6 +5,7 @@ import math
 from collections import deque
 from collections.abc import Callable
 from datetime import datetime, timedelta
+from dataclasses import dataclass
 
 from .storage import TrainingStore
 
@@ -18,6 +19,14 @@ from .utils import changed_setpoint, is_direct_user_action, sanitize_entity_id_f
 
 _LOGGER = logging.getLogger(__name__)
 SUSTAINED_PERIOD = timedelta(hours=1)
+
+
+@dataclass(frozen=True)
+class UserPreferenceRequest:
+    """Explicit preference captured before awaiting the target service."""
+
+    row: dict[str, str | float]
+    revision: int
 
 
 class DataCollector:
@@ -54,6 +63,7 @@ class DataCollector:
         self._occupancy_unsubscribe: Callable[[], None] | None = None
         self._sustained_cancel: Callable[[], None] | None = None
         self._sustained_revision = 0
+        self._pending_request: tuple[str, float, int] | None = None
         self._comfort_tolerance = 0.9 if hass.config.units.temperature_unit == UnitOfTemperature.FAHRENHEIT else 0.5
         self._explicit_contexts: deque[str] = deque(maxlen=128)
 
@@ -104,7 +114,16 @@ class DataCollector:
         old_state = event.data.get("old_state")
         new_state = event.data.get("new_state")
 
-        if (
+        pending = self._pending_request
+        expected_echo = (
+            pending is not None
+            and old_state is not None and new_state is not None
+            and old_state.state == new_state.state
+            and new_state.attributes.get(ATTR_TEMPERATURE) == pending[1]
+            and pending[0] in (event.context.id, event.context.parent_id)
+            and pending[2] == self._sustained_revision
+        )
+        if not expected_echo and (
             old_state is None or new_state is None
             or old_state.state != new_state.state
             or old_state.attributes.get(ATTR_TEMPERATURE) != new_state.attributes.get(ATTR_TEMPERATURE)
@@ -135,17 +154,18 @@ class DataCollector:
         return row
 
     @callback
-    def capture_user_request(self, temperature: float, context: Context) -> dict[str, str | float]:
+    def capture_user_request(self, temperature: float, context: Context) -> UserPreferenceRequest:
         """Capture explicit preference and avoid duplicate echoed training labels."""
         self._explicit_contexts.append(context.id)
         self._cancel_sustained()
-        return self._snapshot(temperature)
+        self._pending_request = (context.id, temperature, self._sustained_revision)
+        return UserPreferenceRequest(self._snapshot(temperature), self._sustained_revision)
 
     @callback
-    def save_user_request(self, row: dict[str, str | float]) -> None:
+    def save_user_request(self, request: UserPreferenceRequest) -> None:
         """Persist an explicit user preference after a successful service call."""
         self._entry.async_create_background_task(
-            self.hass, self._async_save_row(row, self._sustained_revision), "collect_user_request"
+            self.hass, self._async_save_row(request.row, request.revision), "collect_user_request"
         )
 
     async def async_collect_data_point(self, target_temperature: float) -> None:
@@ -183,6 +203,7 @@ class DataCollector:
     def _cancel_sustained(self) -> None:
         """Invalidate any outstanding weak observation."""
         self._sustained_revision += 1
+        self._pending_request = None
         if self._sustained_cancel:
             self._sustained_cancel()
             self._sustained_cancel = None

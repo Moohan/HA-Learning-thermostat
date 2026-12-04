@@ -71,6 +71,7 @@ async def test_explicit_preference_is_recorded_once(hass, tmp_path):
 @pytest.mark.parametrize("change", ["none", "occupancy", "temperature", "off", "disabled", "unsettled"])
 async def test_sustained_preference_requires_continuous_evidence(hass, tmp_path, change):
     from unittest.mock import patch
+    from datetime import timedelta
     import csv
     from io import StringIO
     from homeassistant.util import dt as dt_util
@@ -93,6 +94,7 @@ async def test_sustained_preference_requires_continuous_evidence(hass, tmp_path,
                               context=Context(user_id="user"))
         await hass.async_block_till_done()
         timer.assert_called_once()
+        assert timer.call_args.args[1] == timedelta(hours=1)
         callback = timer.call_args.args[2]
         if change == "occupancy":
             hass.states.async_set("binary_sensor.occupied", "off")
@@ -152,4 +154,31 @@ async def test_storage_failure_does_not_prevent_setup_and_recovers(hass, tmp_pat
     await collector.async_collect_data_point(21)
     assert collector.storage_available
     retrain.assert_called_once()
+    collector.stop()
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+async def test_explicit_request_revision_survives_only_expected_echo(hass, tmp_path, interrupted):
+    from unittest.mock import patch
+
+    entry = Mock()
+    entry.async_create_background_task.side_effect = lambda hass, coro, name: hass.async_create_task(coro, name)
+    collector = DataCollector(hass, "climate.target", [], str(tmp_path / "training.csv"),
+                              entry=entry, comfort_occupancy_entity="binary_sensor.occupied")
+    hass.states.async_set("binary_sensor.occupied", "on")
+    hass.states.async_set("climate.target", "heat", {"temperature": 20, "current_temperature": 21})
+    await collector.async_setup()
+    collector.learning_enabled = True
+    collector.sustained_learning_enabled = True
+    with patch("custom_components.learning_thermostat.data_collector.async_call_later") as timer:
+        context = Context(user_id="user")
+        request = collector.capture_user_request(21, context)
+        if interrupted:
+            collector.sustained_learning_enabled = False
+            collector.sustained_learning_enabled = True
+        hass.states.async_set("climate.target", "heat", {"temperature": 21, "current_temperature": 21}, context=context)
+        await hass.async_block_till_done()
+        collector.save_user_request(request)
+        await hass.async_block_till_done()
+        assert timer.call_count == (0 if interrupted else 1)
     collector.stop()
