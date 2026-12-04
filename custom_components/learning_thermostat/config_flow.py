@@ -63,6 +63,11 @@ def get_advanced_schema(defaults: dict[str, Any] | None = None) -> vol.Schema:
                     domain=["sensor", "binary_sensor"], multiple=True
                 ),
             ),
+            vol.Optional(
+                "comfort_occupancy_entity",
+                description={"suggested_value": defaults["comfort_occupancy_entity"]}
+                if defaults.get("comfort_occupancy_entity") else None,
+            ): selector.EntitySelector(selector.EntitySelectorConfig(domain="binary_sensor")),
             vol.Required(
                 "override_duration",
                 default=defaults.get("override_duration") or 60,
@@ -173,6 +178,9 @@ class LearningThermostatOptionsFlowHandler(config_entries.OptionsFlow):
                     step_id="init", data_schema=get_options_schema(user_input),
                     errors={"target_climate_entity": "target_changed"},
                 )
+            # An omitted optional occupancy selector disables weak learning.
+            if get_entry_config(self.config_entry).get("comfort_occupancy_entity"):
+                user_input.setdefault("comfort_occupancy_entity", None)
             # Update the config entry title if CONF_NAME has changed
             if CONF_NAME in user_input:
                 self.hass.config_entries.async_update_entry(

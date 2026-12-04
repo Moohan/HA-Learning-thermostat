@@ -363,6 +363,10 @@ class LearningThermostat(ClimateEntity, RestoreEntity):
             self._attr_hvac_mode == HVACMode.AUTO
             and self._attr_preset_mode in LEARNING_PRESETS
         )
+        self._data_collector.sustained_learning_enabled = (
+            self._attr_hvac_mode == HVACMode.AUTO
+            and self._attr_preset_mode == PRESET_LEARNING
+        )
 
     def _control_enabled(self) -> bool:
         """Whether automatic writes are allowed by the chosen operating mode."""

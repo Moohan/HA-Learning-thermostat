@@ -16,7 +16,11 @@
         "data": {
           "areas": "Areas to monitor",
           "include_entities": "Additional entities to monitor",
-          "override_duration": "Manual override duration (minutes)"
+          "override_duration": "Manual override duration (minutes)",
+          "comfort_occupancy_entity": "Sustained preference occupancy sensor (optional)"
+        },
+        "data_description": {
+          "comfort_occupancy_entity": "Select a binary sensor that is on only while the relevant room is occupied. Enables weak observations after an explicit preference is held for an hour in Learning mode. Leave empty to disable."
         }
       }
     },
@@ -40,7 +44,11 @@
           "name": "Integration Name",
           "areas": "Areas to monitor",
           "include_entities": "Additional entities to monitor",
-          "override_duration": "Manual override duration (minutes)"
+          "override_duration": "Manual override duration (minutes)",
+          "comfort_occupancy_entity": "Sustained preference occupancy sensor (optional)"
+        },
+        "data_description": {
+          "comfort_occupancy_entity": "Select a binary sensor that is on only while the relevant room is occupied. Enables weak observations after an explicit preference is held for an hour in Learning mode. Leave empty to disable."
         }
       }
     },

@@ -93,6 +93,20 @@ sensor screening, appear in validation, or keep an otherwise stale model alive.
 They carry one quarter of the weight of a direct observation, and never crowd
 direct observations out of the training budget.
 
+### Optional sustained preferences
+
+Choose an occupancy binary sensor in advanced settings to opt in. It must mean
+that the relevant room is occupied when on. In Learning-only mode, after an
+explicit preference has been saved, the helper can record one additional weak
+observation if the same active setpoint is held for an hour, occupancy remains
+confirmed throughout, and the thermostat reports a current temperature within
+0.5 °C (0.9 °F) of the setpoint at the end. Any setpoint or HVAC mode change,
+loss of occupancy, or switch out of Learning cancels the observation. This is
+not direct evidence of comfort; it is a low-weight continuation of an explicit
+preference. There is no passive inference from model-generated setpoints or
+unoccupied periods. Clearing the occupancy selector disables collection and
+excludes previously inferred observations from subsequent models.
+
 ## Development
 
 Use Python 3.14.2 or newer in a virtual environment:

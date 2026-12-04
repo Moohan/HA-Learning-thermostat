@@ -66,3 +66,73 @@ async def test_explicit_preference_is_recorded_once(hass, tmp_path):
     content = await hass.async_add_executor_job(read_training_snapshot, path)
     assert len(content.splitlines()) == 2
     collector.stop()
+
+
+@pytest.mark.parametrize("change", ["none", "occupancy", "temperature", "off", "disabled", "unsettled"])
+async def test_sustained_preference_requires_continuous_evidence(hass, tmp_path, change):
+    from unittest.mock import patch
+    import csv
+    from io import StringIO
+    from homeassistant.util import dt as dt_util
+
+    entry = Mock()
+    entry.async_create_background_task.side_effect = lambda hass, coro, name: hass.async_create_task(coro, name)
+    path = str(tmp_path / "training.csv")
+    collector = DataCollector(
+        hass, "climate.target", ["binary_sensor.occupied"], path,
+        entry=entry, comfort_occupancy_entity="binary_sensor.occupied",
+    )
+    hass.states.async_set("binary_sensor.occupied", "on")
+    hass.states.async_set("climate.target", "heat", {"temperature": 20, "current_temperature": 21})
+    await collector.async_setup()
+    collector.learning_enabled = True
+    collector.sustained_learning_enabled = True
+
+    with patch("custom_components.learning_thermostat.data_collector.async_call_later") as timer:
+        hass.states.async_set("climate.target", "heat", {"temperature": 21, "current_temperature": 21},
+                              context=Context(user_id="user"))
+        await hass.async_block_till_done()
+        timer.assert_called_once()
+        callback = timer.call_args.args[2]
+        if change == "occupancy":
+            hass.states.async_set("binary_sensor.occupied", "off")
+            hass.states.async_set("binary_sensor.occupied", "on")
+        elif change == "temperature":
+            hass.states.async_set("climate.target", "heat", {"temperature": 22, "current_temperature": 21})
+            hass.states.async_set("climate.target", "heat", {"temperature": 21, "current_temperature": 21})
+        elif change == "off":
+            hass.states.async_set("climate.target", "off", {"temperature": 21, "current_temperature": 21})
+        elif change == "disabled":
+            collector.sustained_learning_enabled = False
+            collector.sustained_learning_enabled = True
+        elif change == "unsettled":
+            hass.states.async_set("climate.target", "heat", {"temperature": 21, "current_temperature": 19})
+        await hass.async_block_till_done()
+        callback(dt_util.utcnow())
+        callback(dt_util.utcnow())  # At most one weak observation per explicit preference.
+        await hass.async_block_till_done()
+
+    raw = await hass.async_add_executor_job(read_training_snapshot, path)
+    rows = list(csv.DictReader(StringIO(raw)))
+    assert [row["observation_source"] for row in rows] == (
+        ["direct", "sustained"] if change == "none" else ["direct"]
+    )
+    collector.stop()
+
+
+async def test_sustained_preference_is_opt_in(hass, tmp_path):
+    from unittest.mock import patch
+
+    entry = Mock()
+    entry.async_create_background_task.side_effect = lambda hass, coro, name: hass.async_create_task(coro, name)
+    collector = DataCollector(hass, "climate.target", [], str(tmp_path / "data.csv"), entry=entry)
+    await collector.async_setup()
+    collector.learning_enabled = True
+    collector.sustained_learning_enabled = True
+    hass.states.async_set("climate.target", "heat", {"temperature": 21, "current_temperature": 21})
+    with patch("custom_components.learning_thermostat.data_collector.async_call_later") as timer:
+        row = collector.capture_user_request(21, Context(user_id="user"))
+        collector.save_user_request(row)
+        await hass.async_block_till_done()
+        timer.assert_not_called()
+    collector.stop()
