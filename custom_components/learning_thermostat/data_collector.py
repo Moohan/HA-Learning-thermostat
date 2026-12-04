@@ -2,12 +2,13 @@
 import logging
 import csv
 import math
+from collections import deque
 from collections.abc import Callable
 
 from .storage import TrainingStore
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import Context, HomeAssistant, callback
 from homeassistant.util import dt as dt_util
 from homeassistant.helpers.event import async_track_state_change_event
 
@@ -43,6 +44,7 @@ class DataCollector:
         self._unsubscribe = None
         self._data_points_collected = 0
         self.learning_enabled = False
+        self._explicit_contexts: deque[str] = deque(maxlen=128)
 
     async def async_setup(self) -> None:
         """Set up the data collector and listeners."""
@@ -65,6 +67,7 @@ class DataCollector:
             self.learning_enabled
             and temperature is not None
             and is_direct_user_action(event.context)
+            and event.context.id not in self._explicit_contexts
         ):
             row = self._snapshot(temperature)
             self._entry.async_create_background_task(
@@ -80,6 +83,19 @@ class DataCollector:
             row[feature] = state.state if state else "unknown"
         row["target_temperature"] = target_temperature
         return row
+
+    @callback
+    def capture_user_request(self, temperature: float, context: Context) -> dict[str, str | float]:
+        """Capture explicit preference and avoid duplicate echoed training labels."""
+        self._explicit_contexts.append(context.id)
+        return self._snapshot(temperature)
+
+    @callback
+    def save_user_request(self, row: dict[str, str | float]) -> None:
+        """Persist an explicit user preference after a successful service call."""
+        self._entry.async_create_background_task(
+            self.hass, self._async_save_row(row), "collect_user_request"
+        )
 
     async def async_collect_data_point(self, target_temperature: float) -> None:
         """Collect and persist a validated observation."""

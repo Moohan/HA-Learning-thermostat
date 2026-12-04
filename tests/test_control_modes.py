@@ -103,3 +103,30 @@ async def test_prediction_echo_does_not_suspend_control(thermostat):
         context=Context(parent_id=context.id),
     ))
     assert not thermostat._is_override_active
+
+
+async def test_automatic_cooldown(thermostat):
+    from homeassistant.util import dt as dt_util
+    from datetime import timedelta
+
+    thermostat._attr_preset_mode = PRESET_CONTROLLING
+    await thermostat._async_prediction_loop()
+    await thermostat._async_prediction_loop()
+    thermostat._async_set_target_climate_temp.assert_awaited_once()
+    thermostat._last_automatic_attempt = dt_util.utcnow() - timedelta(minutes=31)
+    await thermostat._async_prediction_loop()
+    assert thermostat._async_set_target_climate_temp.await_count == 2
+
+
+async def test_small_prediction_does_not_issue_command(thermostat):
+    thermostat._attr_preset_mode = PRESET_CONTROLLING
+    thermostat._ml_core.async_predict_temperature.return_value = 20.1
+    await thermostat._async_prediction_loop()
+    thermostat._async_set_target_climate_temp.assert_not_awaited()
+
+
+async def test_automatic_command_does_not_fabricate_target_state(thermostat):
+    thermostat._attr_preset_mode = PRESET_CONTROLLING
+    await thermostat._async_prediction_loop()
+    thermostat._async_set_target_climate_temp.assert_awaited_once()
+    assert thermostat.target_temperature == 20.0

@@ -37,7 +37,14 @@ override is still active. External setpoint changes, including other automations
 adjustments, pause automatic control. Only changes with a direct HA user context
 are used as training labels; integrations that do not preserve user context cannot
 reliably distinguish physical adjustments from automation commands.
-Control also pauses while the underlying thermostat is off.
+Control also pauses while the underlying thermostat is off. Automatic commands
+are limited to one attempt every 30 minutes and must change the reported setpoint
+by at least 0.5 °C (0.9 °F), or one thermostat step if larger. The helper displays
+the actual reported setpoint after automatic commands rather than assuming success.
+Manual commands are not rate-limited. Explicit user setpoints sent through the
+helper are recorded even when confirming the existing temperature, provided the
+service call succeeds and learning is enabled. This offers a way to provide
+positive preference examples without repeatedly changing the temperature.
 Control requires a trained model, a valid target and an
 explicit controlling preset.
 

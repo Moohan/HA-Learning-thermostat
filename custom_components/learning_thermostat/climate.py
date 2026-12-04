@@ -3,7 +3,7 @@ import asyncio
 from collections import deque
 import logging
 import math
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 
@@ -30,7 +30,7 @@ from homeassistant.helpers.restore_state import RestoreEntity
 
 from . import LearningThermostatConfigEntry
 from .const import DOMAIN
-from .utils import changed_setpoint, sanitize_entity_id_for_feature, get_entry_config
+from .utils import changed_setpoint, is_direct_user_action, sanitize_entity_id_for_feature, get_entry_config
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -45,6 +45,7 @@ CONTROL_PRESETS = {PRESET_CONTROLLING, PRESET_LEARNING_CONTROLLING}
 LEARNING_PRESETS = {PRESET_LEARNING, PRESET_LEARNING_CONTROLLING}
 
 SCAN_INTERVAL = timedelta(minutes=5)
+MIN_CONTROL_INTERVAL = timedelta(minutes=30)
 PARALLEL_UPDATES = 1
 
 
@@ -142,6 +143,8 @@ class LearningThermostat(ClimateEntity, RestoreEntity):
         self._prediction_lock = asyncio.Lock()
         self._control_lock = asyncio.Lock()
         self._control_revision = 0
+        self._last_automatic_attempt: datetime | None = None
+        self._minimum_auto_delta = 0.9 if temperature_unit == UnitOfTemperature.FAHRENHEIT else 0.5
         self._prediction_contexts: deque[str] = deque(maxlen=64)
 
     async def async_added_to_hass(self) -> None:
@@ -172,6 +175,12 @@ class LearningThermostat(ClimateEntity, RestoreEntity):
             )
             if restored_preset in PRESETS:
                 self._attr_preset_mode = restored_preset
+
+            last_attempt = last_state.attributes.get("last_automatic_attempt")
+            if isinstance(last_attempt, str):
+                restored_attempt = dt_util.parse_datetime(last_attempt)
+                if restored_attempt and restored_attempt.tzinfo and restored_attempt <= dt_util.utcnow():
+                    self._last_automatic_attempt = restored_attempt
 
             override_ends = last_state.attributes.get("override_ends_at")
             if isinstance(override_ends, str):
@@ -271,6 +280,8 @@ class LearningThermostat(ClimateEntity, RestoreEntity):
         }
         if self._is_override_active and self._override_end_time:
             attrs["override_ends_at"] = self._override_end_time.isoformat()
+        if self._last_automatic_attempt:
+            attrs["last_automatic_attempt"] = self._last_automatic_attempt.isoformat()
         return attrs
 
     async def async_set_temperature(self, **kwargs):
@@ -289,7 +300,14 @@ class LearningThermostat(ClimateEntity, RestoreEntity):
         # Invalidate a prediction immediately, before waiting for any active write.
         self._control_revision += 1
         async with self._control_lock:
-            await self._async_set_target_climate_temp(temperature, context=self.context)
+            context = self.context
+            direct = context is not None and is_direct_user_action(context)
+            observation = None
+            if direct and self._data_collector.learning_enabled:
+                observation = self._data_collector.capture_user_request(temperature, context)
+            await self._async_set_target_climate_temp(temperature, context=context)
+            if observation is not None:
+                self._data_collector.save_user_request(observation)
             self._attr_target_temperature = temperature
             self._is_override_active = True
             self._override_end_time = dt_util.now() + self._override_duration
@@ -365,6 +383,7 @@ class LearningThermostat(ClimateEntity, RestoreEntity):
             or not self._control_enabled()
             or not self._ml_core.is_trained
             or not self.available
+            or self._automatic_cooldown_active()
         ):
             return
 
@@ -393,6 +412,8 @@ class LearningThermostat(ClimateEntity, RestoreEntity):
                 revision != self._control_revision
                 or not self._control_enabled()
                 or not self.available
+                or not self._ml_core.is_trained
+                or self._automatic_cooldown_active()
                 or self._is_override_active
             ):
                 return
@@ -406,15 +427,32 @@ class LearningThermostat(ClimateEntity, RestoreEntity):
                 target = self.hass.states.get(self._target_climate_entity)
                 if not target or target.state in (HVACMode.OFF, STATE_UNKNOWN, STATE_UNAVAILABLE):
                     return
+                current = target.attributes.get(ATTR_TEMPERATURE)
+                if not isinstance(current, (float, int)) or not math.isfinite(current):
+                    return
+                minimum_delta = max(self._minimum_auto_delta, self.target_temperature_step)
+                if abs(temperature - current) + 1e-8 < minimum_delta:
+                    return
                 context = Context()
                 self._prediction_contexts.append(context.id)
+                # Rate-limit attempts, including failed writes, to avoid hammering
+                # unreliable devices or oscillating the heat demand.
+                self._last_automatic_attempt = dt_util.utcnow()
                 await self._async_set_target_climate_temp(temperature, context=context)
             except (HomeAssistantError, TypeError, ValueError) as err:
                 _LOGGER.debug("Could not apply predicted temperature: %s", err)
                 self.async_write_ha_state()
                 return
-            self._attr_target_temperature = temperature
-            self.async_write_ha_state()
+            # Display the target's reported setpoint rather than assuming the
+            # service call was physically applied.
+            self._update_target_state(self.hass.states.get(self._target_climate_entity))
+
+    def _automatic_cooldown_active(self) -> bool:
+        """Prevent repeated automatic commands within a thirty-minute period."""
+        return (
+            self._last_automatic_attempt is not None
+            and dt_util.utcnow() - self._last_automatic_attempt < MIN_CONTROL_INTERVAL
+        )
 
     async def _async_set_target_climate_temp(self, temperature, context=None):
         """Set the temperature on the target climate entity."""

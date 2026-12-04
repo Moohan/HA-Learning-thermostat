@@ -43,3 +43,26 @@ async def test_learning_event(hass, tmp_path, context, enabled, old, new, expect
     if expected:
         assert ",7,21.0" in content
     collector.stop()
+
+
+async def test_explicit_preference_is_recorded_once(hass, tmp_path):
+    entry = Mock()
+    entry.async_create_background_task.side_effect = lambda hass, coro, name: hass.async_create_task(coro, name)
+    path = str(tmp_path / "training.csv")
+    collector = DataCollector(hass, "climate.target", ["sensor.outside"], path, entry=entry)
+    await collector.async_setup()
+    collector.learning_enabled = True
+    hass.states.async_set("sensor.outside", "7")
+    context = Context(user_id="user")
+    row = collector.capture_user_request(21, context)
+    collector._async_handle_initial_learning_state_change(Event(
+        "state_changed",
+        {"old_state": State("climate.target", "heat", {"temperature": 20}),
+         "new_state": State("climate.target", "heat", {"temperature": 21})},
+        context=context,
+    ))
+    collector.save_user_request(row)
+    await hass.async_block_till_done()
+    content = await hass.async_add_executor_job(read_training_snapshot, path)
+    assert len(content.splitlines()) == 2
+    collector.stop()
