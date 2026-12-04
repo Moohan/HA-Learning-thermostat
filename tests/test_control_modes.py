@@ -29,7 +29,10 @@ def thermostat(hass):
     entity._attr_available = True
     entity.async_write_ha_state = Mock()
     entity._async_set_target_climate_temp = AsyncMock()
-    return entity
+    yield entity
+    if entity._prediction_task is not None:
+        entity._prediction_task()
+        entity._prediction_task = None
 
 
 async def test_learning_only_never_writes(thermostat):
