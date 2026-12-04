@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from io import StringIO
 import logging
 import math
@@ -15,18 +16,26 @@ import numpy as np
 import pandas as pd
 from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import RandomForestRegressor
+from sklearn.dummy import DummyRegressor
+from sklearn.metrics import mean_absolute_error
 from sklearn.impute import SimpleImputer
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder
 
+from homeassistant.const import UnitOfTemperature
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
 
 from .storage import read_training_snapshot
 
 _LOGGER = logging.getLogger(__name__)
-MODEL_VERSION = 1
-MIN_SAMPLES = 20
+MODEL_VERSION = 2
+MIN_SAMPLES = 30
+MIN_DAYS = 7
+TRAINING_WINDOW = timedelta(days=180)
+MAX_MODEL_AGE = timedelta(days=90)
+MAX_SAMPLES = 2000
+MAX_CATEGORY_COUNT = 16
 TIME_FEATURES = ("time_sin", "time_cos", "day_of_week")
 MISSING_VALUES = {"", "unknown", "unavailable", "nan", "none"}
 
@@ -41,6 +50,14 @@ class TrainedModel:
     numeric: tuple[str, ...]
     categorical: tuple[str, ...]
     pipeline: Pipeline
+    temperature_unit: str
+    strategy: str
+    sample_count: int
+    validation_count: int
+    validation_mae: float
+    baseline_mae: float
+    approved: bool
+    last_observation: datetime
 
 
 def _clean_sensor(value: object) -> str | None:
@@ -91,13 +108,37 @@ class MLCore:
         self._model_path = Path(model_path)
         self._features = tuple(sorted(set(feature_names)))
         self._timezone = str(hass.config.time_zone)
+        self._temperature_unit = str(hass.config.units.temperature_unit)
+        self._error_limit = 1.8 if self._temperature_unit == UnitOfTemperature.FAHRENHEIT else 1.0
+        self._improvement_margin = self._error_limit / 10
         self._model: TrainedModel | None = None
         self._train_lock = asyncio.Lock()
 
     @property
     def is_trained(self) -> bool:
         """Whether a compatible fitted model is available."""
-        return self._model is not None
+        return bool(
+            self._model is not None
+            and self._model.approved
+            and dt_util.utcnow() - self._model.last_observation <= MAX_MODEL_AGE
+        )
+
+    @property
+    def quality(self) -> dict[str, str | int | float | bool | None]:
+        """Summarise model evaluation without exposing household data."""
+        model = self._model
+        if model is None:
+            return {"status": "collecting_data"}
+        return {
+            "status": "ready" if self.is_trained else "not_ready",
+            "strategy": model.strategy,
+            "sample_count": model.sample_count,
+            "validation_count": model.validation_count,
+            "validation_mae": round(model.validation_mae, 3),
+            "baseline_mae": round(model.baseline_mae, 3),
+            "temperature_unit": model.temperature_unit,
+            "approved": model.approved,
+        }
 
     async def async_initialize(self) -> None:
         """Load a model only if its version and active features match."""
@@ -113,6 +154,7 @@ class MLCore:
                 and model.version == MODEL_VERSION
                 and model.features == self._features
                 and model.timezone == self._timezone
+                and model.temperature_unit == self._temperature_unit
             ):
                 return model
             _LOGGER.info("Saved model schema has changed; retraining is required")
@@ -132,7 +174,7 @@ class MLCore:
                 _LOGGER.exception("Could not save trained thermostat model")
                 return False
             self._model = model
-            return True
+            return self.is_trained
 
     def _train_model_sync(self) -> TrainedModel | None:
         try:
@@ -140,48 +182,93 @@ class MLCore:
             data = pd.read_csv(StringIO(raw), dtype=str, keep_default_na=False)
             target = pd.to_numeric(data["target_temperature"], errors="coerce")
             timestamps = pd.to_datetime(data["timestamp"], utc=True, errors="coerce", format="mixed")
-            valid = target.notna() & np.isfinite(target) & timestamps.notna()
-            data, target, timestamps = data.loc[valid], target.loc[valid], timestamps.loc[valid]
-            if len(data) < MIN_SAMPLES:
-                _LOGGER.debug("Need %d valid training observations; have %d", MIN_SAMPLES, len(data))
+            now = pd.Timestamp(dt_util.utcnow())
+            valid = (
+                target.notna() & np.isfinite(target) & timestamps.notna()
+                & (timestamps >= now - TRAINING_WINDOW) & (timestamps <= now)
+            )
+            indices = timestamps.loc[valid].sort_values(kind="stable").index[-MAX_SAMPLES:]
+            data, target, timestamps = data.loc[indices], target.loc[indices], timestamps.loc[indices]
+            days = timestamps.dt.tz_convert(self._timezone).dt.date
+            distinct_days = sorted(days.unique())
+            if len(data) < MIN_SAMPLES or len(distinct_days) < MIN_DAYS:
+                _LOGGER.debug("Need %d observations over %d days; have %d over %d days",
+                              MIN_SAMPLES, MIN_DAYS, len(data), len(distinct_days))
                 return None
 
+            # Hold back whole recent days, never random rows from the same day.
+            validation_days = max(2, math.ceil(len(distinct_days) * 0.25))
+            holdout = days >= distinct_days[-validation_days]
+            training = ~holdout
+            if training.sum() < 20 or holdout.sum() < 5:
+                return None
+
+            # Infer usable sensor types only from the training portion.
             numeric: list[str] = []
             categorical: list[str] = []
             for name in self._features:
                 if name not in data:
                     continue
-                values = data[name].map(_clean_sensor).dropna()
-                if values.empty:
+                values = data.loc[training, name].map(_clean_sensor).dropna()
+                if values.empty or len(values) < training.sum() / 2 or values.nunique() < 2:
                     continue
                 if pd.to_numeric(values, errors="coerce").notna().all():
                     numeric.append(name)
-                else:
+                elif values.nunique() <= MAX_CATEGORY_COUNT:
                     categorical.append(name)
 
             frame = _feature_frame(data, timestamps, numeric, categorical, self._timezone)
-            preprocessor = ColumnTransformer(
-                [
-                    ("num", SimpleImputer(strategy="median", keep_empty_features=True), [*numeric, *TIME_FEATURES]),
-                    ("cat", OneHotEncoder(handle_unknown="ignore"), categorical),
-                ]
-            )
-            pipeline = Pipeline(
-                [
-                    ("preprocessor", preprocessor),
-                    ("regressor", RandomForestRegressor(n_estimators=100, random_state=42, n_jobs=1)),
-                ]
-            )
+            candidates = [
+                ("median", self._pipeline("median", [], [])),
+                ("schedule", self._pipeline("schedule", [], [])),
+            ]
+            if numeric or categorical:
+                candidates.append(("context", self._pipeline("context", numeric, categorical)))
+
+            selected = None
+            selected_mae = math.inf
+            baseline_mae = math.inf
+            for strategy, pipeline in candidates:
+                pipeline.fit(frame.loc[training], target.loc[training])
+                error = float(mean_absolute_error(target.loc[holdout], pipeline.predict(frame.loc[holdout])))
+                if strategy == "median":
+                    baseline_mae = error
+                # Prefer the simpler model unless the more complex one gives a
+                # meaningful improvement on data from previously unseen days.
+                if selected is None or error < selected_mae - self._improvement_margin:
+                    selected = (strategy, pipeline)
+                    selected_mae = error
+
+            assert selected is not None
+            strategy, pipeline = selected
             pipeline.fit(frame, target)
             return TrainedModel(
                 MODEL_VERSION, self._features, self._timezone,
                 tuple(numeric), tuple(categorical), pipeline,
+                self._temperature_unit, strategy, len(data), int(holdout.sum()),
+                selected_mae, baseline_mae, selected_mae <= self._error_limit,
+                timestamps.iloc[-1].to_pydatetime(),
             )
         except FileNotFoundError:
             _LOGGER.debug("No thermostat training data yet")
         except Exception:
             _LOGGER.exception("Could not train thermostat model")
         return None
+
+    @staticmethod
+    def _pipeline(strategy: str, numeric: Sequence[str], categorical: Sequence[str]) -> Pipeline:
+        """Construct a conservative candidate predictor."""
+        preprocessor = ColumnTransformer(
+            [
+                ("num", SimpleImputer(strategy="median", keep_empty_features=True), [*numeric, *TIME_FEATURES]),
+                ("cat", OneHotEncoder(handle_unknown="ignore"), list(categorical)),
+            ]
+        )
+        regressor = (
+            DummyRegressor(strategy="median") if strategy == "median"
+            else RandomForestRegressor(n_estimators=64, random_state=42, n_jobs=1, min_samples_leaf=3, max_depth=8)
+        )
+        return Pipeline([("preprocessor", preprocessor), ("regressor", regressor)])
 
     def _save_model(self, model: TrainedModel) -> None:
         """Write the model atomically without destroying the previous snapshot."""
@@ -198,7 +285,7 @@ class MLCore:
     async def async_predict_temperature(self, sensor_data: Mapping[str, str]) -> float | None:
         """Predict with the currently published model, even during retraining."""
         model = self._model
-        if model is None:
+        if model is None or not self.is_trained:
             return None
         return await self.hass.async_add_executor_job(self._predict_temperature_sync, model, dict(sensor_data))
 

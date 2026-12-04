@@ -12,5 +12,6 @@ async def test_diagnostics(hass, mock_config_entry):
         "configured_area_count": 0,
         "configured_sensor_count": 0,
         "model_trained": False,
+        "model_quality": {"status": "collecting_data"},
         "learning_enabled": True,
     }

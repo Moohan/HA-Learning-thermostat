@@ -41,6 +41,19 @@ Control also pauses while the underlying thermostat is off.
 Control requires a trained model, a valid target and an
 explicit controlling preset.
 
+## How the model earns permission to control
+
+A minimum of 30 valid manual observations across at least seven distinct days
+is required. The most recent quarter of observed days (at least two days) is
+held out to compare a constant median, a time-based schedule and a sensor-aware
+random forest. The simplest model is preferred unless a more complex one
+improves mean absolute error by at least 0.1 °C (0.18 °F). Automatic control
+requires an error of no more than 1 °C (1.8 °F) on those held-out observations.
+This is evidence about manual setpoint prediction, not proof of comfort or
+energy savings. Models are trained on up to 2,000 observations from the last
+180 days and expire after 90 days without a recent training observation.
+Diagnostics report the evaluation outcome, sample counts and error.
+
 ## Development
 
 Use Python 3.14.2 or newer in a virtual environment:

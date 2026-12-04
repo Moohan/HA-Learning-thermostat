@@ -1,7 +1,8 @@
 """Exercise the real model and feature transformations."""
 
 import math
-from datetime import datetime, timedelta, UTC
+from datetime import timedelta
+from homeassistant.util import dt as dt_util
 from unittest.mock import patch
 
 import pytest
@@ -18,11 +19,11 @@ def model_and_store(hass, tmp_path):
     return model, store
 
 
-def populate(store, count=30):
-    start = datetime(2026, 1, 1, tzinfo=UTC)
+def populate(store, count=80):
+    start = dt_util.utcnow() - timedelta(days=30)
     for i in range(count):
         store.append({
-            "timestamp": (start + timedelta(hours=i)).isoformat(),
+            "timestamp": (start + timedelta(hours=i * 6)).isoformat(),
             "outside": "unavailable" if i % 7 == 0 else str(i % 10),
             "presence": "on" if i % 2 else "off",
             "target_temperature": 20 + i % 2,
@@ -71,3 +72,46 @@ async def test_time_only_model(hass, tmp_path):
     model = MLCore(hass, path, str(tmp_path / "model.joblib"), feature_names=[])
     assert await model.async_train_model()
     assert await model.async_predict_temperature({}) is not None
+
+
+async def test_constant_preferences_select_median(hass, tmp_path):
+    path = str(tmp_path / "training.csv")
+    store = TrainingStore(path, [])
+    start = dt_util.utcnow() - timedelta(days=30)
+    def write():
+        for i in range(80):
+            store.append({"timestamp": (start + timedelta(hours=6*i)).isoformat(),
+                          "target_temperature": 20})
+    await hass.async_add_executor_job(write)
+    model = MLCore(hass, path, str(tmp_path / "model.joblib"), feature_names=[])
+    assert await model.async_train_model()
+    assert model.quality["strategy"] == "median"
+    assert model.quality["validation_mae"] == 0
+
+
+async def test_model_rejects_bad_recent_predictions(hass, tmp_path):
+    path = str(tmp_path / "training.csv")
+    store = TrainingStore(path, [])
+    start = dt_util.utcnow() - timedelta(days=30)
+    def write():
+        for i in range(80):
+            store.append({"timestamp": (start + timedelta(hours=6*i)).isoformat(),
+                          "target_temperature": 18 if i < 60 else 24})
+    await hass.async_add_executor_job(write)
+    model = MLCore(hass, path, str(tmp_path / "model.joblib"), feature_names=[])
+    assert not await model.async_train_model()
+    assert not model.is_trained
+    assert model.quality["validation_mae"] > 1
+    assert await model.async_predict_temperature({}) is None
+
+
+async def test_many_changes_on_one_day_are_not_enough(hass, tmp_path):
+    path = str(tmp_path / "training.csv")
+    store = TrainingStore(path, [])
+    start = dt_util.utcnow() - timedelta(days=1)
+    def write():
+        for i in range(80):
+            store.append({"timestamp": (start + timedelta(minutes=i)).isoformat(), "target_temperature": 20})
+    await hass.async_add_executor_job(write)
+    model = MLCore(hass, path, str(tmp_path / "model.joblib"), feature_names=[])
+    assert not await model.async_train_model()

@@ -18,5 +18,6 @@ async def async_get_config_entry_diagnostics(
         "configured_area_count": len(config.get("areas", [])),
         "configured_sensor_count": len(runtime.sensor_entities),
         "model_trained": runtime.ml_core.is_trained,
+        "model_quality": runtime.ml_core.quality,
         "learning_enabled": runtime.data_collector.learning_enabled,
     }
