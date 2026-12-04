@@ -1,6 +1,10 @@
 """Climate platform for the Learning Thermostat integration."""
+import asyncio
 import logging
+import math
 from datetime import timedelta
+
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 
 from homeassistant.core import HomeAssistant, callback, Context
 from homeassistant.util import dt as dt_util
@@ -38,6 +42,16 @@ PRESETS = [PRESET_CONTROLLING, PRESET_LEARNING_CONTROLLING]
 
 SCAN_INTERVAL = timedelta(minutes=5)
 PARALLEL_UPDATES = 1
+
+
+def normalise_temperature(value: float, minimum: float, maximum: float, step: float) -> float:
+    """Clamp a finite setpoint and align it with the target temperature step."""
+    if not all(math.isfinite(v) for v in (value, minimum, maximum, step)):
+        raise ValueError("Temperature and limits must be finite")
+    if step <= 0 or maximum < minimum:
+        raise ValueError("Invalid temperature limits or step")
+    bounded = min(maximum, max(minimum, value))
+    return round(min(maximum, max(minimum, minimum + round((bounded - minimum) / step) * step)), 8)
 
 
 async def async_setup_entry(
@@ -120,6 +134,9 @@ class LearningThermostat(ClimateEntity, RestoreEntity):
         self._is_override_active = False
         self._override_end_time = None
         self._prediction_task = None
+        self._prediction_lock = asyncio.Lock()
+        self._control_lock = asyncio.Lock()
+        self._control_revision = 0
 
     async def async_added_to_hass(self) -> None:
         """Run when entity about to be added."""
@@ -169,6 +186,8 @@ class LearningThermostat(ClimateEntity, RestoreEntity):
 
     async def async_will_remove_from_hass(self) -> None:
         """Run when entity will be removed."""
+        self._control_revision += 1
+        self._attr_available = False
         if self._prediction_task:
             self._prediction_task()
             self._prediction_task = None
@@ -177,9 +196,10 @@ class LearningThermostat(ClimateEntity, RestoreEntity):
     @callback
     def _update_target_state(self, state):
         """Update internal state from the target climate entity."""
-        self._attr_available = bool(
-            state and state.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN)
-        )
+        available = bool(state and state.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN))
+        if self._attr_available != available:
+            self._control_revision += 1
+        self._attr_available = available
         if self._attr_available:
             self._attr_current_temperature = state.attributes.get("current_temperature")
             self._attr_min_temp = state.attributes.get("min_temp", self._attr_min_temp)
@@ -211,6 +231,7 @@ class LearningThermostat(ClimateEntity, RestoreEntity):
                 "%s: Manual change detected on target entity. Starting override.",
                 self.name,
             )
+            self._control_revision += 1
             self._attr_target_temperature = new_state.attributes.get(ATTR_TEMPERATURE)
             self._is_override_active = True
             self._override_end_time = dt_util.now() + self._override_duration
@@ -245,24 +266,28 @@ class LearningThermostat(ClimateEntity, RestoreEntity):
         if temperature is None:
             return
 
-        self._attr_target_temperature = temperature
-        self._is_override_active = True
-        self._override_end_time = dt_util.now() + self._override_duration
+        try:
+            temperature = normalise_temperature(
+                float(temperature), self.min_temp, self.max_temp, self.target_temperature_step
+            )
+        except (TypeError, ValueError) as err:
+            raise ServiceValidationError("Invalid target temperature") from err
 
-        _LOGGER.info(
-            "%s: Manual override to %s%s until %s",
-            self.name,
-            temperature,
-            self.temperature_unit,
-            self._override_end_time,
-        )
-
-        await self._async_set_target_climate_temp(temperature, context=self.context)
-        self.async_write_ha_state()
+        # Invalidate a prediction immediately, before waiting for any active write.
+        self._control_revision += 1
+        async with self._control_lock:
+            await self._async_set_target_climate_temp(temperature, context=self.context)
+            self._attr_target_temperature = temperature
+            self._is_override_active = True
+            self._override_end_time = dt_util.now() + self._override_duration
+            self.async_write_ha_state()
 
     async def async_set_hvac_mode(self, hvac_mode):
         """Set new target hvac mode."""
-        self._attr_hvac_mode = hvac_mode
+        if hvac_mode not in HVAC_MODES:
+            raise ServiceValidationError("Unsupported HVAC mode")
+        self._control_revision += 1
+        self._attr_hvac_mode = HVACMode(hvac_mode)
         await self._async_update_prediction_task()
         self.async_write_ha_state()
 
@@ -277,8 +302,7 @@ class LearningThermostat(ClimateEntity, RestoreEntity):
     async def async_set_preset_mode(self, preset_mode: str):
         """Set new preset mode."""
         if preset_mode not in PRESETS:
-            _LOGGER.warning("Unsupported preset mode: %s", preset_mode)
-            return
+            raise ServiceValidationError("Unsupported preset mode")
         self._attr_preset_mode = preset_mode
         self._data_collector.learning_enabled = (
             preset_mode == PRESET_LEARNING_CONTROLLING
@@ -298,6 +322,13 @@ class LearningThermostat(ClimateEntity, RestoreEntity):
 
     async def _async_prediction_loop(self, now=None):
         """The main loop that gets predictions and sets the temperature."""
+        if self._prediction_lock.locked():
+            return
+        async with self._prediction_lock:
+            await self._async_predict_and_control()
+
+    async def _async_predict_and_control(self) -> None:
+        """Obtain a prediction and recheck eligibility before sending it."""
         if (
             self._attr_hvac_mode != HVACMode.AUTO
             or not self._ml_core.is_trained
@@ -318,21 +349,45 @@ class LearningThermostat(ClimateEntity, RestoreEntity):
             feature_name = sanitize_entity_id_for_feature(entity_id)
             sensor_data[feature_name] = state.state if state else "unknown"
 
+        revision = self._control_revision
         predicted_temp = await self._ml_core.async_predict_temperature(sensor_data)
 
-        if predicted_temp is not None:
-            _LOGGER.info("%s: Predicted temperature: %s", self.name, predicted_temp)
-            self._attr_target_temperature = round(predicted_temp, 1)
-            await self._async_set_target_climate_temp(
-                self._attr_target_temperature, context=Context()
-            )
-        else:
-            _LOGGER.warning("%s: Failed to get a prediction.", self.name)
-        
-        self.async_write_ha_state()
+        if predicted_temp is None:
+            self.async_write_ha_state()
+            return
+
+        async with self._control_lock:
+            if (
+                revision != self._control_revision
+                or self._attr_hvac_mode != HVACMode.AUTO
+                or not self.available
+                or self._is_override_active
+            ):
+                return
+            try:
+                temperature = normalise_temperature(
+                    float(predicted_temp),
+                    self.min_temp,
+                    self.max_temp,
+                    self.target_temperature_step,
+                )
+                await self._async_set_target_climate_temp(temperature, context=Context())
+            except (HomeAssistantError, TypeError, ValueError) as err:
+                _LOGGER.debug("Could not apply predicted temperature: %s", err)
+                self.async_write_ha_state()
+                return
+            self._attr_target_temperature = temperature
+            self.async_write_ha_state()
 
     async def _async_set_target_climate_temp(self, temperature, context=None):
         """Set the temperature on the target climate entity."""
+        state = self.hass.states.get(self._target_climate_entity)
+        if not state or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+            raise HomeAssistantError("Target thermostat is unavailable")
+        if self._target_climate_entity == self.entity_id:
+            raise ServiceValidationError("A thermostat cannot control itself")
+        if state.attributes.get(ATTR_TEMPERATURE) == temperature:
+            return
         await self.hass.services.async_call(
             "climate",
             "set_temperature",
