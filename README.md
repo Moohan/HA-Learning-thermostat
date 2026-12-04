@@ -48,6 +48,15 @@ positive preference examples without repeatedly changing the temperature.
 Control requires a trained model, a valid target and an
 explicit controlling preset.
 
+## Shadow mode
+
+In Learning mode, the helper evaluates a validated model every five minutes and
+exposes its suggested setpoint in the climate entity's `recommended_temperature`
+attribute. `recommendation_status` explains when advice is unavailable. The
+reported target temperature remains separate. Recommendations are also available
+while automatic commands are paused by overrides, cooldown or an off target.
+No automatic write is made in Learning mode.
+
 ## How the model earns permission to control
 
 A minimum of 30 valid manual observations across at least seven distinct days

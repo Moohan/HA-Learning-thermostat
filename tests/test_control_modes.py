@@ -35,7 +35,9 @@ def thermostat(hass):
 async def test_learning_only_never_writes(thermostat):
     assert thermostat.preset_mode == PRESET_LEARNING
     await thermostat._async_prediction_loop()
-    thermostat._ml_core.async_predict_temperature.assert_not_awaited()
+    thermostat._ml_core.async_predict_temperature.assert_awaited_once()
+    assert thermostat.extra_state_attributes["recommended_temperature"] == 22.0
+    assert thermostat.target_temperature == 21.0
     thermostat._async_set_target_climate_temp.assert_not_awaited()
 
 
@@ -130,3 +132,28 @@ async def test_automatic_command_does_not_fabricate_target_state(thermostat):
     await thermostat._async_prediction_loop()
     thermostat._async_set_target_climate_temp.assert_awaited_once()
     assert thermostat.target_temperature == 20.0
+
+
+async def test_shadow_clears_unavailable_prediction(thermostat):
+    await thermostat._async_prediction_loop()
+    thermostat._ml_core.async_predict_temperature.return_value = None
+    await thermostat._async_prediction_loop()
+    assert thermostat.extra_state_attributes["recommended_temperature"] is None
+    assert thermostat.extra_state_attributes["recommendation_status"] == "insufficient_context"
+
+
+async def test_shadow_off_clears_recommendation(thermostat):
+    await thermostat._async_prediction_loop()
+    await thermostat.async_set_hvac_mode(HVACMode.OFF)
+    assert thermostat.extra_state_attributes["recommended_temperature"] is None
+    assert thermostat.extra_state_attributes["recommendation_status"] == "off"
+
+
+async def test_shadow_recommends_during_override(thermostat):
+    from homeassistant.util import dt as dt_util
+    thermostat._attr_preset_mode = PRESET_CONTROLLING
+    thermostat._is_override_active = True
+    thermostat._override_end_time = dt_util.now() + timedelta(minutes=30)
+    await thermostat._async_prediction_loop()
+    assert thermostat.extra_state_attributes["recommended_temperature"] == 22
+    thermostat._async_set_target_climate_temp.assert_not_awaited()
