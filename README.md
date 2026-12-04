@@ -11,6 +11,14 @@ The machine-learning dependencies now use NumPy 2.x. Previously saved models may
 not be compatible with the updated libraries; keep the training CSV and retrain
 if an old model cannot be loaded.
 
+## Configuration
+
+Select an available climate entity supporting a single temperature setpoint. Each
+underlying thermostat can have only one learning helper. To change the underlying
+thermostat, create a new helper rather than reusing unrelated training data.
+
+Diagnostics expose aggregate health only, not sensor names, values or learned preferences.
+
 ## Operating modes
 
 The learning climate entity wraps an existing thermostat. It does not change the

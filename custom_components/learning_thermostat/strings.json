@@ -22,6 +22,12 @@
     },
     "abort": {
       "already_configured": "This thermostat is already configured."
+    },
+    "error": {
+      "invalid_target": "Select a climate entity.",
+      "recursive_target": "A learning thermostat cannot target another learning thermostat.",
+      "target_unavailable": "The target thermostat must be available during setup.",
+      "unsupported_target": "The target must support a single temperature setpoint."
     }
   },
   "options": {
@@ -37,6 +43,9 @@
           "override_duration": "Manual override duration (minutes)"
         }
       }
+    },
+    "error": {
+      "target_changed": "To learn a different thermostat, create a new learning thermostat. Training data is specific to the original target."
     }
   }
 }

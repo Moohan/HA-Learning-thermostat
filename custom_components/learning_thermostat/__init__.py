@@ -7,12 +7,13 @@ from dataclasses import dataclass
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
+from homeassistant.exceptions import ConfigEntryError
 from homeassistant.helpers.device_registry import async_get as async_get_device_registry
 from homeassistant.helpers.entity_registry import async_get as async_get_entity_registry
 
 from .data_collector import DataCollector
 from .ml_core import MLCore
-from .utils import get_entry_config, sanitize_entity_id_for_feature
+from .utils import get_entry_config, sanitize_entity_id_for_feature, target_error
 
 @dataclass
 class LearningThermostatData:
@@ -35,6 +36,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: LearningThermostatConfig
 
     # Merged configuration
     config = get_entry_config(entry)
+    error = target_error(hass, config["target_climate_entity"], entry=entry, require_available=False)
+    if error:
+        raise ConfigEntryError(f"Invalid target thermostat: {error}")
 
     # --- Find all sensor entities from the selected areas ---
     entity_registry = async_get_entity_registry(hass)

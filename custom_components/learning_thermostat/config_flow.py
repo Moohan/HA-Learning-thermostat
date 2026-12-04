@@ -10,6 +10,7 @@ from homeassistant.const import CONF_NAME
 from homeassistant.config_entries import ConfigFlowResult
 
 from .const import DOMAIN
+from .utils import get_entry_config, target_error
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -104,9 +105,16 @@ class LearningThermostatConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def async_step_user(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Handle the initial step."""
         if user_input is not None:
-            self.data.update(user_input)
-
             target = user_input["target_climate_entity"]
+            error = target_error(self.hass, target)
+            if error == "already_configured":
+                return self.async_abort(reason=error)
+            if error:
+                return self.async_show_form(
+                    step_id="user", data_schema=get_basic_schema(user_input),
+                    errors={"target_climate_entity": error},
+                )
+            self.data.update(user_input)
             await self.async_set_unique_id(f"learning_thermostat:{target}")
             self._abort_if_unique_id_configured()
 
@@ -159,6 +167,12 @@ class LearningThermostatOptionsFlowHandler(config_entries.OptionsFlow):
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Manage the options."""
         if user_input is not None:
+            target = user_input["target_climate_entity"]
+            if target != get_entry_config(self.config_entry)["target_climate_entity"]:
+                return self.async_show_form(
+                    step_id="init", data_schema=get_options_schema(user_input),
+                    errors={"target_climate_entity": "target_changed"},
+                )
             # Update the config entry title if CONF_NAME has changed
             if CONF_NAME in user_input:
                 self.hass.config_entries.async_update_entry(

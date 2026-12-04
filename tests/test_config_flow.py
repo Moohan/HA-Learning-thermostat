@@ -1,5 +1,8 @@
 """Test the Learning Thermostat config flow."""
+import pytest
 from voluptuous import Undefined
+from homeassistant.components.climate import ClimateEntityFeature
+from homeassistant.helpers import entity_registry as er
 from homeassistant import config_entries, data_entry_flow
 from homeassistant.core import HomeAssistant
 from custom_components.learning_thermostat.const import DOMAIN
@@ -13,6 +16,7 @@ async def test_config_flow_full_path(hass: HomeAssistant) -> None:
     assert result["type"] == data_entry_flow.FlowResultType.FORM
     assert result["step_id"] == "user"
 
+    hass.states.async_set("climate.living_room", "heat", {"supported_features": 1})
     # Fill basic options and check advanced
     result = await hass.config_entries.flow.async_configure(
         result["flow_id"],
@@ -50,7 +54,7 @@ async def test_config_flow_simple_path_with_existing_entity(hass: HomeAssistant)
     hass.states.async_set(
         "climate.living_room",
         "heat",
-        {"friendly_name": "Living Room"},
+        {"friendly_name": "Living Room", "supported_features": 1},
     )
 
     result = await hass.config_entries.flow.async_init(
@@ -86,10 +90,8 @@ async def test_config_flow_simple_path_without_entity(hass: HomeAssistant) -> No
         },
     )
 
-    assert result["type"] == data_entry_flow.FlowResultType.CREATE_ENTRY
-    assert result["title"] == "Learning Thermostat"
-    assert result["data"]["target_climate_entity"] == "climate.living_room"
-    assert result["data"]["name"] == "Learning Thermostat"
+    assert result["type"] == data_entry_flow.FlowResultType.FORM
+    assert result["errors"] == {"target_climate_entity": "target_unavailable"}
 
 async def test_config_flow_duplicate_abort(hass: HomeAssistant) -> None:
     """Test that the config flow aborts if the climate entity is already configured."""
@@ -203,3 +205,33 @@ async def test_config_flow_schema_no_default_none(hass: HomeAssistant) -> None:
             # Ensure no default is set when it's not provided
             # vol.Undefined is a class, but instances of it are used as defaults
             assert isinstance(key.default, Undefined) or key.default == Undefined or str(key.default) == "..."
+
+
+@pytest.mark.parametrize(
+    ("features", "expected"),
+    [(ClimateEntityFeature.TARGET_TEMPERATURE_RANGE, "unsupported_target"), (0, "unsupported_target")],
+)
+async def test_unsupported_target(hass, features, expected):
+    hass.states.async_set("climate.range_only", "heat_cool", {"supported_features": int(features)})
+    result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": config_entries.SOURCE_USER})
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {"target_climate_entity": "climate.range_only"})
+    assert result["errors"] == {"target_climate_entity": expected}
+
+
+async def test_recursive_target(hass):
+    registry = er.async_get(hass)
+    entity = registry.async_get_or_create("climate", DOMAIN, "proxy")
+    hass.states.async_set(entity.entity_id, "auto", {"supported_features": 1})
+    result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": config_entries.SOURCE_USER})
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {"target_climate_entity": entity.entity_id})
+    assert result["errors"] == {"target_climate_entity": "recursive_target"}
+
+
+async def test_options_cannot_retarget(hass, mock_config_entry):
+    mock_config_entry.add_to_hass(hass)
+    result = await hass.config_entries.options.async_init(mock_config_entry.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {"target_climate_entity": "climate.other", "override_duration": 60}
+    )
+    assert result["errors"] == {"target_climate_entity": "target_changed"}
+    assert not mock_config_entry.options
