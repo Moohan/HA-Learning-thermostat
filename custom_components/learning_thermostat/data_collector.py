@@ -43,7 +43,7 @@ class DataCollector:
         self._store = TrainingStore(storage_path, self._feature_names)
         self._unsubscribe = None
         self._data_points_collected = 0
-        self.learning_enabled = True
+        self.learning_enabled = False
 
     async def async_setup(self) -> None:
         """Set up the data collector and listeners."""

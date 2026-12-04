@@ -12,6 +12,7 @@ from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.learning_thermostat.climate import (
     PRESET_CONTROLLING,
+    PRESET_LEARNING,
     PRESET_LEARNING_CONTROLLING,
 )
 
@@ -109,9 +110,9 @@ async def test_learning_toggle_via_presets(
         blocking=True,
     )
 
-    # Default preset is Learning & Controlling
+    # Default preset is Learning, without automatic control.
     state = hass.states.get("climate.learning_thermostat")
-    assert state.attributes.get("preset_mode") == PRESET_LEARNING_CONTROLLING
+    assert state.attributes.get("preset_mode") == PRESET_LEARNING
 
     # Check that learning_enabled was set on the data collector instance
     data_collector_instance = mock_data_collector.return_value
@@ -135,5 +136,17 @@ async def test_learning_toggle_via_presets(
         "set_preset_mode",
         {"entity_id": "climate.learning_thermostat", "preset_mode": PRESET_LEARNING_CONTROLLING},
         blocking=True,
+    )
+    assert data_collector_instance.learning_enabled is True
+
+    # Switching the helper off stops learning as well as control.
+    await hass.services.async_call(
+        "climate", "turn_off", {"entity_id": "climate.learning_thermostat"}, blocking=True,
+    )
+    assert data_collector_instance.learning_enabled is False
+
+    # Turning it on restores the previously selected mode.
+    await hass.services.async_call(
+        "climate", "turn_on", {"entity_id": "climate.learning_thermostat"}, blocking=True,
     )
     assert data_collector_instance.learning_enabled is True

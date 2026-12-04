@@ -14,6 +14,9 @@ Reference: https://contributors.home-assistant.io/core/quality-scale/rules/
   event-driven climate updates.
 - Registered climate entities become unavailable when unloaded; availability
   follows the target climate entity.
+- New entries default to learning without automatic control; Off disables both.
+- Training CSV schema changes preserve historical columns and model retraining
+  publishes only a successfully persisted compatible model.
 
 ## Remaining work (not claimed as complete)
 

@@ -36,9 +36,12 @@ _LOGGER = logging.getLogger(__name__)
 # Simplified HVAC modes
 HVAC_MODES = [HVACMode.OFF, HVACMode.AUTO]
 # Presets define the sub-mode of AUTO
+PRESET_LEARNING = "Learning"
 PRESET_CONTROLLING = "Controlling"
 PRESET_LEARNING_CONTROLLING = "Learning & Controlling"
-PRESETS = [PRESET_CONTROLLING, PRESET_LEARNING_CONTROLLING]
+PRESETS = [PRESET_LEARNING, PRESET_CONTROLLING, PRESET_LEARNING_CONTROLLING]
+CONTROL_PRESETS = {PRESET_CONTROLLING, PRESET_LEARNING_CONTROLLING}
+LEARNING_PRESETS = {PRESET_LEARNING, PRESET_LEARNING_CONTROLLING}
 
 SCAN_INTERVAL = timedelta(minutes=5)
 PARALLEL_UPDATES = 1
@@ -128,8 +131,9 @@ class LearningThermostat(ClimateEntity, RestoreEntity):
             self._attr_max_temp = 35.0
             self._attr_target_temperature_step = 0.5
         self._attr_current_temperature = None
-        self._attr_hvac_mode = HVACMode.OFF  # Default to OFF
-        self._attr_preset_mode = PRESET_LEARNING_CONTROLLING
+        # A newly configured helper observes preferences without issuing commands.
+        self._attr_hvac_mode = HVACMode.AUTO
+        self._attr_preset_mode = PRESET_LEARNING
 
         self._is_override_active = False
         self._override_end_time = None
@@ -161,14 +165,20 @@ class LearningThermostat(ClimateEntity, RestoreEntity):
                         self._attr_hvac_mode = HVACMode.OFF
                 except ValueError:
                     self._attr_hvac_mode = HVACMode.OFF
-            self._attr_preset_mode = last_state.attributes.get(
-                "preset_mode", PRESET_LEARNING_CONTROLLING
+            restored_preset = last_state.attributes.get(
+                "operating_preset", last_state.attributes.get("preset_mode")
             )
+            if restored_preset in PRESETS:
+                self._attr_preset_mode = restored_preset
 
-        # Sync learning mode
-        self._data_collector.learning_enabled = (
-            self._attr_preset_mode == PRESET_LEARNING_CONTROLLING
-        )
+            override_ends = last_state.attributes.get("override_ends_at")
+            if isinstance(override_ends, str):
+                restored_end = dt_util.parse_datetime(override_ends)
+                if restored_end and restored_end.tzinfo and restored_end > dt_util.now():
+                    self._override_end_time = restored_end
+                    self._is_override_active = True
+
+        self._sync_learning_mode()
 
         self.async_on_remove(
             async_track_state_change_event(
@@ -188,6 +198,7 @@ class LearningThermostat(ClimateEntity, RestoreEntity):
         """Run when entity will be removed."""
         self._control_revision += 1
         self._attr_available = False
+        self._data_collector.learning_enabled = False
         if self._prediction_task:
             self._prediction_task()
             self._prediction_task = None
@@ -202,6 +213,9 @@ class LearningThermostat(ClimateEntity, RestoreEntity):
         self._attr_available = available
         if self._attr_available:
             self._attr_current_temperature = state.attributes.get("current_temperature")
+            target_temperature = state.attributes.get(ATTR_TEMPERATURE)
+            if isinstance(target_temperature, (float, int)) and math.isfinite(target_temperature):
+                self._attr_target_temperature = target_temperature
             self._attr_min_temp = state.attributes.get("min_temp", self._attr_min_temp)
             self._attr_max_temp = state.attributes.get("max_temp", self._attr_max_temp)
             self._attr_target_temperature_step = state.attributes.get(
@@ -255,6 +269,7 @@ class LearningThermostat(ClimateEntity, RestoreEntity):
             "target_climate_entity": self._target_climate_entity,
             "model_trained": self._ml_core.is_trained,
             "is_override_active": self._is_override_active,
+            "operating_preset": self._attr_preset_mode,
         }
         if self._is_override_active and self._override_end_time:
             attrs["override_ends_at"] = self._override_end_time.isoformat()
@@ -288,6 +303,7 @@ class LearningThermostat(ClimateEntity, RestoreEntity):
             raise ServiceValidationError("Unsupported HVAC mode")
         self._control_revision += 1
         self._attr_hvac_mode = HVACMode(hvac_mode)
+        self._sync_learning_mode()
         await self._async_update_prediction_task()
         self.async_write_ha_state()
 
@@ -303,11 +319,26 @@ class LearningThermostat(ClimateEntity, RestoreEntity):
         """Set new preset mode."""
         if preset_mode not in PRESETS:
             raise ServiceValidationError("Unsupported preset mode")
+        self._control_revision += 1
         self._attr_preset_mode = preset_mode
-        self._data_collector.learning_enabled = (
-            preset_mode == PRESET_LEARNING_CONTROLLING
-        )
+        self._sync_learning_mode()
+        await self._async_update_prediction_task()
         self.async_write_ha_state()
+
+    @callback
+    def _sync_learning_mode(self) -> None:
+        """Enable data collection only in an explicitly selected learning mode."""
+        self._data_collector.learning_enabled = (
+            self._attr_hvac_mode == HVACMode.AUTO
+            and self._attr_preset_mode in LEARNING_PRESETS
+        )
+
+    def _control_enabled(self) -> bool:
+        """Whether automatic writes are allowed by the chosen operating mode."""
+        return (
+            self._attr_hvac_mode == HVACMode.AUTO
+            and self._attr_preset_mode in CONTROL_PRESETS
+        )
 
     async def _async_update_prediction_task(self):
         """Start or stop the prediction task based on the current HVAC mode."""
@@ -315,7 +346,7 @@ class LearningThermostat(ClimateEntity, RestoreEntity):
             self._prediction_task()
             self._prediction_task = None
 
-        if self._attr_hvac_mode == HVACMode.AUTO:
+        if self._control_enabled():
             self._prediction_task = async_track_time_interval(
                 self.hass, self._async_prediction_loop, SCAN_INTERVAL
             )
@@ -330,7 +361,7 @@ class LearningThermostat(ClimateEntity, RestoreEntity):
     async def _async_predict_and_control(self) -> None:
         """Obtain a prediction and recheck eligibility before sending it."""
         if (
-            self._attr_hvac_mode != HVACMode.AUTO
+            not self._control_enabled()
             or not self._ml_core.is_trained
             or not self.available
         ):
@@ -359,7 +390,7 @@ class LearningThermostat(ClimateEntity, RestoreEntity):
         async with self._control_lock:
             if (
                 revision != self._control_revision
-                or self._attr_hvac_mode != HVACMode.AUTO
+                or not self._control_enabled()
                 or not self.available
                 or self._is_override_active
             ):

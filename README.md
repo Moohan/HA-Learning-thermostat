@@ -11,6 +11,23 @@ The machine-learning dependencies now use NumPy 2.x. Previously saved models may
 not be compatible with the updated libraries; keep the training CSV and retrain
 if an old model cannot be loaded.
 
+## Operating modes
+
+The learning climate entity wraps an existing thermostat. It does not change the
+underlying thermostat's HVAC mode or directly switch heating equipment on or off.
+
+- **Auto / Learning** (default for new entries): observe manual setpoint changes,
+  but never automatically send temperature commands.
+- **Auto / Controlling**: apply model predictions without adding new training data.
+- **Auto / Learning & Controlling**: learn from manual changes and apply predictions.
+- **Off**: suspend both learning and automatic control. Explicit manual setpoint
+  commands through the helper still work, subject to target availability.
+
+Existing saved control modes are restored. A manual temperature override suspends
+automatic predictions for the configured duration, including after restart if the
+override is still active. Control requires a trained model, a valid target and an
+explicit controlling preset.
+
 ## Development
 
 Use Python 3.14.2 or newer in a virtual environment:
