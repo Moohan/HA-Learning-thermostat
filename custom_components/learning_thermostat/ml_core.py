@@ -29,11 +29,12 @@ from homeassistant.util import dt as dt_util
 from .storage import read_training_snapshot
 
 _LOGGER = logging.getLogger(__name__)
-MODEL_VERSION = 4
+MODEL_VERSION = 5
 MIN_SAMPLES = 30
 MIN_DAYS = 7
 TRAINING_WINDOW = timedelta(days=180)
 MAX_MODEL_AGE = timedelta(days=90)
+PREFERENCE_HALF_LIFE_DAYS = 45
 MAX_SAMPLES = 2000
 MAX_CATEGORY_COUNT = 16
 MAX_CONTEXT_FEATURES = 8
@@ -95,6 +96,12 @@ def _feature_frame(
     frame["time_cos"] = np.cos(2 * np.pi * seconds / 86400)
     frame["day_of_week"] = local.dt.dayofweek
     return frame
+
+
+def recency_weights(timestamps: pd.Series, reference: pd.Timestamp) -> pd.Series:
+    """Give observations half the weight for every 45 days of age."""
+    ages = (reference - timestamps).dt.total_seconds().clip(lower=0) / 86400
+    return np.exp2(-ages / PREFERENCE_HALF_LIFE_DAYS)
 
 
 def select_context_features(
@@ -274,6 +281,9 @@ class MLCore:
                 data.loc[training], target.loc[training], numeric, categorical,
             )
             frame = _feature_frame(data, timestamps, numeric, categorical, self._timezone)
+            # Recency relative to the fitting period, not to the holdout.
+            train_weights = recency_weights(timestamps.loc[training], timestamps.loc[training].max())
+            final_weights = recency_weights(timestamps, timestamps.max())
             candidates = [
                 ("median", self._pipeline("median", [], [])),
                 ("schedule", self._pipeline("schedule", [], [])),
@@ -287,7 +297,7 @@ class MLCore:
             simple_mae = math.inf
             baseline_mae = math.inf
             for strategy, pipeline in candidates:
-                pipeline.fit(frame.loc[training], target.loc[training])
+                pipeline.fit(frame.loc[training], target.loc[training], regressor__sample_weight=train_weights)
                 error = float(mean_absolute_error(target.loc[holdout], pipeline.predict(frame.loc[holdout])))
                 if strategy == "median":
                     baseline_mae = error
@@ -304,12 +314,12 @@ class MLCore:
 
             assert selected is not None
             strategy, pipeline = selected
-            pipeline.fit(frame, target)
+            pipeline.fit(frame, target, regressor__sample_weight=final_weights)
             fallback_strategy = None
             fallback_pipeline = None
             if strategy == "context" and simple is not None and simple_mae <= self._error_limit:
                 fallback_strategy, fallback_pipeline = simple
-                fallback_pipeline.fit(frame, target)
+                fallback_pipeline.fit(frame, target, regressor__sample_weight=final_weights)
             known_categories = {
                 name: frozenset(data[name].map(_clean_sensor).dropna())
                 for name in categorical

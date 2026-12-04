@@ -68,6 +68,9 @@ requires an error of no more than 1 °C (1.8 °F) on those held-out observations
 This is evidence about manual setpoint prediction, not proof of comfort or
 energy savings. Models are trained on up to 2,000 observations from the last
 180 days and expire after 90 days without a recent training observation.
+Training observations are weighted by recency with a 45-day half-life; validation
+errors remain unweighted and are calculated only on the held-out days. This
+favours changing preferences without assuming that old preferences are invalid.
 If fewer than 75% of a selected context model's sensor features are currently
 usable (including previously unseen categorical states), the integration falls
 back to an independently validated time-based or constant model. If that simpler
