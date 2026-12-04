@@ -166,11 +166,13 @@ def test_feature_screening_excludes_uninformative_and_limits_features():
 
     for i in range(MAX_CONTEXT_FEATURES + 3):
         frame[f"feature_{i:02}"] = target
+    for i in range(MAX_CONTEXT_FEATURES + 3):
+        frame[f"category_{i:02}"] = frame["presence"]
     numeric, categorical = select_context_features(
-        frame, target, [c for c in frame if c.startswith("feature_")], []
+        frame, target, [c for c in frame if c.startswith("feature_")],
+        [c for c in frame if c.startswith("category_")],
     )
-    assert len(numeric) == MAX_CONTEXT_FEATURES
-    assert categorical == []
+    assert len(numeric) + len(categorical) == MAX_CONTEXT_FEATURES
 
 
 def test_feature_screening_is_safe_for_constant_targets():
@@ -180,6 +182,19 @@ def test_feature_screening_is_safe_for_constant_targets():
 
     frame = pd.DataFrame({"numeric": range(8), "category": ["a", "b"] * 4})
     assert select_context_features(frame, pd.Series([20] * 8), ["numeric"], ["category"]) == ([], [])
+
+
+def test_screening_detects_nonlinear_and_supported_categories():
+    import pandas as pd
+    from custom_components.learning_thermostat.ml_core import select_context_features
+
+    x = pd.Series([-2, -1, 0, 1, 2] * 10)
+    target = 18 + x ** 2
+    frame = pd.DataFrame({"nonlinear": x, "category": x.astype(str)})
+    frame.loc[0, "category"] = "singleton"
+    numeric, categorical = select_context_features(frame, target, ["nonlinear"], ["category"])
+    assert numeric == ["nonlinear"]
+    assert categorical == ["category"]
 
 
 def test_recency_weights_have_expected_half_life():
@@ -212,3 +227,13 @@ async def test_recency_adapts_constant_model(hass, tmp_path):
     assert await model.async_train_model()
     assert model.quality["strategy"] == "median"
     assert await model.async_predict_temperature({}) == pytest.approx(21)
+
+
+def test_median_estimator_honours_sample_weights():
+    """Regression test for the actual supported scikit-learn estimator."""
+    import pandas as pd
+
+    frame = pd.DataFrame({"time_sin": [0, 0, 0], "time_cos": [1, 1, 1], "day_of_week": [0, 1, 2]})
+    model = MLCore._pipeline("median", [], [])
+    model.fit(frame, [18, 20, 22], regressor__sample_weight=[1, 1, 8])
+    assert model.predict(frame)[0] == pytest.approx(22)
