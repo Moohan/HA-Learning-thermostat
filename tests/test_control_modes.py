@@ -29,6 +29,7 @@ def thermostat(hass):
     entity._attr_available = True
     entity.async_write_ha_state = Mock()
     entity._async_set_target_climate_temp = AsyncMock()
+    entity._update_target_state(hass.states.get("climate.target"))
     yield entity
     if entity._prediction_task is not None:
         entity._prediction_task()
@@ -40,7 +41,7 @@ async def test_learning_only_never_writes(thermostat):
     await thermostat._async_prediction_loop()
     thermostat._ml_core.async_predict_temperature.assert_awaited_once()
     assert thermostat.extra_state_attributes["recommended_temperature"] == 22.0
-    assert thermostat.target_temperature == 21.0
+    assert thermostat.target_temperature == 20.0
     thermostat._async_set_target_climate_temp.assert_not_awaited()
 
 
@@ -139,6 +140,7 @@ async def test_automatic_command_does_not_fabricate_target_state(thermostat):
 
 async def test_shadow_clears_unavailable_prediction(thermostat):
     await thermostat._async_prediction_loop()
+    assert thermostat.extra_state_attributes["recommended_temperature"] == 22
     thermostat._ml_core.async_predict_temperature.return_value = None
     await thermostat._async_prediction_loop()
     assert thermostat.extra_state_attributes["recommended_temperature"] is None
@@ -147,6 +149,7 @@ async def test_shadow_clears_unavailable_prediction(thermostat):
 
 async def test_shadow_off_clears_recommendation(thermostat):
     await thermostat._async_prediction_loop()
+    assert thermostat.extra_state_attributes["recommended_temperature"] == 22
     await thermostat.async_set_hvac_mode(HVACMode.OFF)
     assert thermostat.extra_state_attributes["recommended_temperature"] is None
     assert thermostat.extra_state_attributes["recommendation_status"] == "off"
@@ -160,3 +163,35 @@ async def test_shadow_recommends_during_override(thermostat):
     await thermostat._async_prediction_loop()
     assert thermostat.extra_state_attributes["recommended_temperature"] == 22
     thermostat._async_set_target_climate_temp.assert_not_awaited()
+
+
+async def test_shadow_refresh_exception_clears_advice(thermostat):
+    await thermostat._async_prediction_loop()
+    assert thermostat.extra_state_attributes["recommended_temperature"] == 22
+    thermostat._ml_core.async_predict_temperature.side_effect = RuntimeError("prediction failed")
+    await thermostat._async_prediction_loop()
+    assert thermostat.extra_state_attributes["recommended_temperature"] is None
+    assert thermostat.extra_state_attributes["recommendation_status"] == "prediction_failed"
+
+
+async def test_write_failure_preserves_valid_advice(thermostat):
+    thermostat._attr_preset_mode = PRESET_CONTROLLING
+    thermostat._async_set_target_climate_temp.side_effect = ValueError("target rejected command")
+    await thermostat._async_prediction_loop()
+    assert thermostat.extra_state_attributes["recommended_temperature"] == 22
+    assert thermostat.extra_state_attributes["recommendation_status"] == "available"
+
+
+async def test_external_change_invalidates_existing_advice(thermostat):
+    from homeassistant.core import Context, Event, State
+
+    await thermostat._async_prediction_loop()
+    assert thermostat.extra_state_attributes["recommended_temperature"] == 22
+    thermostat._async_target_climate_state_listener(Event(
+        "state_changed",
+        {"old_state": State("climate.target", "heat", {"temperature": 20}),
+         "new_state": State("climate.target", "heat", {"temperature": 19})},
+        context=Context(),
+    ))
+    assert thermostat.extra_state_attributes["recommended_temperature"] is None
+    assert thermostat.extra_state_attributes["recommendation_status"] == "pending"

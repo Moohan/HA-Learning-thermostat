@@ -104,18 +104,35 @@ def recency_weights(timestamps: pd.Series, reference: pd.Timestamp) -> pd.Series
     return np.exp2(-ages / PREFERENCE_HALF_LIFE_DAYS)
 
 
+def _adjusted_category_score(values: pd.Series, target: pd.Series) -> float:
+    """Estimate association after removing singleton groups and penalising complexity."""
+    counts = values.value_counts()
+    valid = values.isin(counts[counts >= 2].index)
+    observed = target.loc[valid]
+    n = len(observed)
+    if n < 5:
+        return 0.0
+    grouped = observed.groupby(values.loc[valid], observed=True)
+    sizes = grouped.size()
+    k = len(sizes)
+    if k < 2 or n <= k:
+        return 0.0
+    total = float(((observed - observed.mean()) ** 2).sum())
+    if total <= 0:
+        return 0.0
+    between = float((sizes * (grouped.mean() - observed.mean()) ** 2).sum())
+    # Adjust explained variance for the number of fitted category means.
+    adjusted = 1 - (1 - between / total) * (n - 1) / (n - k)
+    return math.sqrt(max(0.0, min(1.0, adjusted))) * math.sqrt(n / len(target))
+
+
 def select_context_features(
     data: pd.DataFrame,
     target: pd.Series,
     numeric: Sequence[str],
     categorical: Sequence[str],
 ) -> tuple[list[str], list[str]]:
-    """Rank features on training data only and bound contextual model complexity.
-
-    Numeric features use absolute rank correlation; categorical features use
-    the fraction of target variance explained by category means. These are
-    screening statistics, not causal effects or final model performance.
-    """
+    """Screen for monotonic and nonlinear associations on training data only."""
     scores: list[tuple[float, str, bool]] = []
     for name in numeric:
         values = pd.to_numeric(data[name].map(_clean_sensor), errors="coerce")
@@ -125,22 +142,21 @@ def select_context_features(
             continue
         if target.loc[valid].nunique() < 2:
             continue
-        score = abs(float(values.loc[valid].rank().corr(target.loc[valid].rank())))
+        rank_score = abs(float(values.loc[valid].rank().corr(target.loc[valid].rank())))
+        # Quantile bins can detect useful U-shaped or threshold relationships.
+        if values.nunique() <= 5:
+            bins = values
+        else:
+            bins = pd.qcut(values, q=min(5, max(2, int(valid.sum()) // 5)), duplicates="drop")
+        nonlinear_score = _adjusted_category_score(bins, target)
+        score = max(rank_score * math.sqrt(valid.sum() / len(target)), nonlinear_score)
         if math.isfinite(score) and score >= MIN_RELEVANCE:
             scores.append((score, name, True))
     for name in categorical:
+        # Sensor outages are not evidence of household preferences. Exclude
+        # missing states from screening rather than rewarding unreliable sensors.
         values = data[name].map(_clean_sensor)
-        valid = values.notna()
-        observed = target.loc[valid]
-        total = float(((observed - observed.mean()) ** 2).sum())
-        if total <= 0 or valid.sum() < 5:
-            continue
-        grouped = observed.groupby(values.loc[valid])
-        # Singleton categories cannot provide reliable evidence.
-        if grouped.size().min() < 2:
-            continue
-        between = float((grouped.size() * (grouped.mean() - observed.mean()) ** 2).sum())
-        score = math.sqrt(max(0.0, min(1.0, between / total)))
+        score = _adjusted_category_score(values, target)
         if score >= MIN_RELEVANCE:
             scores.append((score, name, False))
     selected = sorted(scores, key=lambda item: (-item[0], item[1]))[:MAX_CONTEXT_FEATURES]
@@ -186,7 +202,7 @@ class MLCore:
         """Summarise model evaluation without exposing household data."""
         model = self._model
         if model is None:
-            return {"status": "collecting_data"}
+            return {"status": "collecting_data", "selected_context_feature_count": 0, "screened_context_feature_count": 0}
         return {
             "status": "ready" if self.is_trained else "not_ready",
             "strategy": model.strategy,
@@ -198,6 +214,7 @@ class MLCore:
             "approved": model.approved,
             "fallback_strategy": model.fallback_strategy,
             "selected_context_feature_count": len(model.numeric) + len(model.categorical) if model.strategy == "context" else 0,
+            "screened_context_feature_count": len(model.numeric) + len(model.categorical),
         }
 
     async def async_initialize(self) -> None:
