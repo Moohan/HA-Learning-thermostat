@@ -72,7 +72,12 @@ If fewer than 75% of a selected context model's sensor features are currently
 usable (including previously unseen categorical states), the integration falls
 back to an independently validated time-based or constant model. If that simpler
 model did not meet the error threshold, automatic prediction abstains entirely.
-Diagnostics report the evaluation outcome, sample counts, error and fallback.
+Context models screen sensor features for predictive association using training
+data only, exclude rare categories and cap the model at eight sensor features.
+The selected contextual model must still beat simpler models on held-out days.
+This screening is not a causal interpretation and may miss interaction-only
+features. Diagnostics report the evaluation outcome, sample counts, error,
+fallback and the number of selected context features.
 
 ## Development
 

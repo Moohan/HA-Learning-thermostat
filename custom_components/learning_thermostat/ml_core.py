@@ -29,13 +29,15 @@ from homeassistant.util import dt as dt_util
 from .storage import read_training_snapshot
 
 _LOGGER = logging.getLogger(__name__)
-MODEL_VERSION = 3
+MODEL_VERSION = 4
 MIN_SAMPLES = 30
 MIN_DAYS = 7
 TRAINING_WINDOW = timedelta(days=180)
 MAX_MODEL_AGE = timedelta(days=90)
 MAX_SAMPLES = 2000
 MAX_CATEGORY_COUNT = 16
+MAX_CONTEXT_FEATURES = 8
+MIN_RELEVANCE = 0.05
 TIME_FEATURES = ("time_sin", "time_cos", "day_of_week")
 MISSING_VALUES = {"", "unknown", "unavailable", "nan", "none"}
 
@@ -95,6 +97,52 @@ def _feature_frame(
     return frame
 
 
+def select_context_features(
+    data: pd.DataFrame,
+    target: pd.Series,
+    numeric: Sequence[str],
+    categorical: Sequence[str],
+) -> tuple[list[str], list[str]]:
+    """Rank features on training data only and bound contextual model complexity.
+
+    Numeric features use absolute rank correlation; categorical features use
+    the fraction of target variance explained by category means. These are
+    screening statistics, not causal effects or final model performance.
+    """
+    scores: list[tuple[float, str, bool]] = []
+    for name in numeric:
+        values = pd.to_numeric(data[name].map(_clean_sensor), errors="coerce")
+        values = values.replace([np.inf, -np.inf], np.nan)
+        valid = values.notna()
+        if valid.sum() < 5 or values.loc[valid].nunique() < 2:
+            continue
+        if target.loc[valid].nunique() < 2:
+            continue
+        score = abs(float(values.loc[valid].rank().corr(target.loc[valid].rank())))
+        if math.isfinite(score) and score >= MIN_RELEVANCE:
+            scores.append((score, name, True))
+    for name in categorical:
+        values = data[name].map(_clean_sensor)
+        valid = values.notna()
+        observed = target.loc[valid]
+        total = float(((observed - observed.mean()) ** 2).sum())
+        if total <= 0 or valid.sum() < 5:
+            continue
+        grouped = observed.groupby(values.loc[valid])
+        # Singleton categories cannot provide reliable evidence.
+        if grouped.size().min() < 2:
+            continue
+        between = float((grouped.size() * (grouped.mean() - observed.mean()) ** 2).sum())
+        score = math.sqrt(max(0.0, min(1.0, between / total)))
+        if score >= MIN_RELEVANCE:
+            scores.append((score, name, False))
+    selected = sorted(scores, key=lambda item: (-item[0], item[1]))[:MAX_CONTEXT_FEATURES]
+    return (
+        sorted(name for _, name, is_numeric in selected if is_numeric),
+        sorted(name for _, name, is_numeric in selected if not is_numeric),
+    )
+
+
 class MLCore:
     """Own a model snapshot; run CPU and file work outside the event loop."""
 
@@ -142,6 +190,7 @@ class MLCore:
             "temperature_unit": model.temperature_unit,
             "approved": model.approved,
             "fallback_strategy": model.fallback_strategy,
+            "selected_context_feature_count": len(model.numeric) + len(model.categorical) if model.strategy == "context" else 0,
         }
 
     async def async_initialize(self) -> None:
@@ -221,6 +270,9 @@ class MLCore:
                 elif values.nunique() <= MAX_CATEGORY_COUNT:
                     categorical.append(name)
 
+            numeric, categorical = select_context_features(
+                data.loc[training], target.loc[training], numeric, categorical,
+            )
             frame = _feature_frame(data, timestamps, numeric, categorical, self._timezone)
             candidates = [
                 ("median", self._pipeline("median", [], [])),
