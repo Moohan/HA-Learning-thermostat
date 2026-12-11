@@ -1,6 +1,14 @@
 # Learning Thermostat for Home Assistant
 
-This is a custom component for Home Assistant that creates a "smart" learning thermostat. The system observes your manual interactions with a climate entity and learns your preferences to automate thermostat adjustments, optimizing for comfort and efficiency.
+Learning Thermostat is a custom Home Assistant integration that wraps an
+existing thermostat and learns from the temperature setpoints you choose. Start
+in Learning mode to collect examples without changing the thermostat
+automatically. Shadow mode can show what the model would have suggested before
+you enable control.
+
+It's a development integration, not a replacement for the thermostat's own
+controls or safety limits. See [configuration and troubleshooting](DOCUMENTATION.md)
+and [quality and validation notes](QUALITY.md) for more detail.
 
 ## Requirements
 
@@ -124,18 +132,18 @@ validation.
 
 ## Installation
 
-### HACS
+### HACS (custom repository)
 
-1.  Go to HACS -> Integrations -> ... (top right) -> Custom Repositories
-2.  Enter `https://github.com/Moohan/HA-Learning-thermostat` as the repository and `Integration` as the category.
-3.  Click "Add".
-4.  The "Learning Thermostat" integration will now be available to install in HACS.
+This repository is not advertised as a HACS catalogue listing. For development
+testing, add `https://github.com/Moohan/HA-Learning-thermostat` as a custom
+repository of type **Integration** and select a development version if HACS
+offers one. Otherwise use the manual method below.
 
-### Manual Installation
+### Manual installation (test instance)
 
-1.  Copy the `custom_components/learning_thermostat` directory to your Home Assistant `custom_components` directory.
-2.  Restart Home Assistant.
-3.  The "Learning Thermostat" integration will now be available to add in the integrations page.
+1. Copy `custom_components/learning_thermostat` into the `custom_components` directory in your Home Assistant configuration.
+2. Restart the test instance, then go to **Settings → Devices & services → Add integration** and select **Learning Thermostat**.
+3. Choose an existing single-setpoint climate entity. Leave the helper in **Learning** while you collect observations.
 
 ## AI Disclaimer
 
